@@ -1,0 +1,41 @@
+# Meta Ads Analyzer - Dependências Python
+
+# Framework principal
+streamlit>=1.28.0
+
+# Processamento de dados
+pandas>=2.0.0
+numpy>=1.24.0
+
+# Visualização
+plotly>=5.15.0
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Banco de dados
+psycopg2-binary>=2.9.0
+SQLAlchemy>=2.0.0
+
+# APIs e requisições
+requests>=2.31.0
+httpx>=0.24.0
+
+# Autenticação
+PyJWT>=2.8.0
+bcrypt>=4.0.0
+
+# Utilitários
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+
+# Logging e monitoramento
+loguru>=0.7.0
+
+# Desenvolvimento e testes
+pytest>=7.4.0
+pytest-cov>=4.1.0
+black>=23.7.0
+flake8>=6.0.0
+
+# Opcional - para deploy
+gunicorn>=21.2.0
