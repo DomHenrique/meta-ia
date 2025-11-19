@@ -47,24 +47,24 @@ class DataProcessor:
             return pd.DataFrame()
     
     def _calculate_additional_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Calcula métricas adicionais"""
+        """Calcula métricas adicionais baseadas em dados reais"""
         try:
-            # ROAS (Return on Ad Spend) - simulado
-            if 'spend' in df.columns:
-                df['estimated_revenue'] = df['spend'] * np.random.uniform(1.5, 4.0, len(df))
-                df['roas'] = df['estimated_revenue'] / df['spend'].replace(0, 1)
-            
-            # Frequency (simulado)
+            # Frequency (calculado a partir de impressões e alcance reais)
             if 'impressions' in df.columns and 'reach' in df.columns:
                 df['frequency'] = df['impressions'] / df['reach'].replace(0, 1)
             
-            # Cost per thousand impressions
+            # Cost per thousand impressions (já deve vir da API, mas recalcula se necessário)
             if 'spend' in df.columns and 'impressions' in df.columns:
-                df['cpm'] = (df['spend'] / df['impressions'].replace(0, 1)) * 1000
+                if 'cpm' not in df.columns or df['cpm'].isna().any():
+                    df['cpm'] = (df['spend'] / df['impressions'].replace(0, 1)) * 1000
             
-            # Engagement rate (simulado)
+            # Engagement rate (baseado em cliques reais)
             if 'clicks' in df.columns and 'impressions' in df.columns:
-                df['engagement_rate'] = (df['clicks'] * np.random.uniform(1.2, 2.5, len(df))) / df['impressions'].replace(0, 1)
+                df['engagement_rate'] = df['clicks'] / df['impressions'].replace(0, 1)
+            
+            # Nota: ROAS e revenue estimados foram removidos pois não são dados reais da API
+            # Se necessário, devem ser buscados da API Meta Ads com campos específicos como 'actions',
+            # 'action_values', etc., que requerem configuração adicional de eventos de conversão
             
             return df
         

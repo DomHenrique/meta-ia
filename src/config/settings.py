@@ -3,8 +3,19 @@ Configurações da aplicação
 """
 
 import os
+from pathlib import Path
 from typing import Optional
 from dataclasses import dataclass
+from dotenv import load_dotenv
+
+# Carregar variáveis de ambiente do arquivo .env
+# Buscar o arquivo .env na raiz do projeto
+env_path = Path(__file__).parent.parent.parent / '.env'
+if env_path.exists():
+    load_dotenv(dotenv_path=env_path, override=True)
+else:
+    # Tentar carregar do diretório atual (para compatibilidade)
+    load_dotenv(override=True)
 
 @dataclass
 class Settings:
@@ -32,6 +43,14 @@ class Settings:
     # App
     DEBUG: bool = os.getenv('DEBUG', 'False').lower() == 'true'
     
+    # MinIO/S3 Storage
+    MINIO_ENDPOINT: Optional[str] = os.getenv('MINIO_ENDPOINT')
+    MINIO_ACCESS_KEY: Optional[str] = os.getenv('MINIO_ACCESS_KEY')
+    MINIO_SECRET_KEY: Optional[str] = os.getenv('MINIO_SECRET_KEY')
+    MINIO_SECURE: bool = os.getenv('MINIO_SECURE', 'False').lower() == 'true'
+    MINIO_BUCKET_NAME: str = os.getenv('MINIO_BUCKET_NAME', 'meta-ads-analyzer')
+    MINIO_REGION: Optional[str] = os.getenv('MINIO_REGION')
+    
     def __post_init__(self):
         """Validações pós-inicialização"""
         if not self.META_ACCESS_TOKEN:
@@ -39,3 +58,12 @@ class Settings:
         
         if not self.WEBHOOK_URL:
             print("⚠️  WEBHOOK_URL não configurado")
+        
+        if not self.MINIO_ENDPOINT:
+            print("⚠️  MINIO_ENDPOINT não configurado")
+        
+        if not self.MINIO_ACCESS_KEY:
+            print("⚠️  MINIO_ACCESS_KEY não configurado")
+        
+        if not self.MINIO_SECRET_KEY:
+            print("⚠️  MINIO_SECRET_KEY não configurado")

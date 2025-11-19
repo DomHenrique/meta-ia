@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import requests
 from typing import Dict, List, Optional
 import json
+import re
 
 # Importações locais
 from src.auth.jwt_auth import JWTAuth
@@ -20,6 +21,7 @@ from src.api.meta_ads_api import MetaAdsAPI
 from src.chat.webhook_chat import WebhookChat
 from src.utils.data_processor import DataProcessor
 from src.config.settings import Settings
+from src.storage.minio_storage import MinIOStorage
 
 # Configuração da página
 st.set_page_config(
@@ -40,13 +42,29 @@ def init_components():
     webhook_chat = WebhookChat(settings.WEBHOOK_URL)
     data_processor = DataProcessor()
     
+    # Inicializar MinIO Storage se configurado
+    minio_storage = None
+    if settings.MINIO_ENDPOINT and settings.MINIO_ACCESS_KEY and settings.MINIO_SECRET_KEY:
+        try:
+            minio_storage = MinIOStorage(
+                endpoint=settings.MINIO_ENDPOINT,
+                access_key=settings.MINIO_ACCESS_KEY,
+                secret_key=settings.MINIO_SECRET_KEY,
+                secure=settings.MINIO_SECURE,
+                region=settings.MINIO_REGION,
+                bucket_name=settings.MINIO_BUCKET_NAME
+            )
+        except Exception as e:
+            st.error(f"Erro ao inicializar MinIO: {e}")
+    
     return {
         'settings': settings,
         'db_manager': db_manager,
         'jwt_auth': jwt_auth,
         'meta_api': meta_api,
         'webhook_chat': webhook_chat,
-        'data_processor': data_processor
+        'data_processor': data_processor,
+        'minio_storage': minio_storage
     }
 
 def main():
@@ -67,7 +85,7 @@ def main():
     # Menu principal
     page = st.sidebar.selectbox(
         "Navegação",
-        ["Dashboard", "Campanhas", "Análise Detalhada", "Chat Assistant", "Configurações"]
+        ["Dashboard", "Campanhas", "Análise Detalhada", "Upload de Arquivos", "Chat Assistant", "Configurações"]
     )
     
     # Roteamento de páginas
@@ -77,6 +95,8 @@ def main():
         show_campaigns(components)
     elif page == "Análise Detalhada":
         show_detailed_analysis(components)
+    elif page == "Upload de Arquivos":
+        show_file_upload(components)
     elif page == "Chat Assistant":
         show_chat_assistant(components)
     elif page == "Configurações":
@@ -110,38 +130,60 @@ def show_dashboard(components: Dict):
     # Buscar dados das campanhas
     campaigns_data = components['meta_api'].get_campaigns_summary()
     
+    if not campaigns_data:
+        st.warning("⚠️ Nenhuma campanha encontrada. Verifique se:")
+        st.write("- O Access Token está configurado corretamente no arquivo .env")
+        st.write("- O token tem as permissões necessárias (ads_read, ads_management)")
+        st.write("- Existem campanhas ativas na sua conta Meta Ads")
+        st.write("- A conexão com a API está funcionando")
+        return
+    
     if campaigns_data:
         processed_data = components['data_processor'].process_campaigns_data(campaigns_data)
         
+        # Buscar dados comparativos da API
+        comparison_data = components['meta_api'].get_insights_comparison(days_current=30, days_previous=30)
+        campaigns_comparison = components['meta_api'].get_campaigns_count_comparison()
+        
+        variations = comparison_data.get('variations', {})
+        campaigns_variation = campaigns_comparison.get('variation', 0)
+        
         with col1:
+            delta_campaigns = f"+{campaigns_variation}" if campaigns_variation > 0 else f"{campaigns_variation}" if campaigns_variation < 0 else None
             st.metric(
                 "Total de Campanhas",
                 len(processed_data),
-                delta=f"+{np.random.randint(1, 5)} esta semana"
+                delta=delta_campaigns
             )
         
         with col2:
             total_spend = processed_data['spend'].sum() if 'spend' in processed_data.columns else 0
+            spend_variation = variations.get('spend', 0)
+            delta_spend = f"+{spend_variation:.1f}%" if spend_variation > 0 else f"{spend_variation:.1f}%" if spend_variation < 0 else None
             st.metric(
                 "Gasto Total",
                 f"R$ {total_spend:,.2f}",
-                delta=f"+{np.random.randint(5, 15)}% vs mês anterior"
+                delta=delta_spend
             )
         
         with col3:
             avg_ctr = processed_data['ctr'].mean() if 'ctr' in processed_data.columns else 0
+            ctr_variation = variations.get('ctr', 0)
+            delta_ctr = f"+{ctr_variation:.2f}%" if ctr_variation > 0 else f"{ctr_variation:.2f}%" if ctr_variation < 0 else None
             st.metric(
                 "CTR Médio",
                 f"{avg_ctr:.2%}",
-                delta=f"+{np.random.uniform(0.1, 0.5):.1%}"
+                delta=delta_ctr
             )
         
         with col4:
             total_impressions = processed_data['impressions'].sum() if 'impressions' in processed_data.columns else 0
+            impressions_variation = variations.get('impressions', 0)
+            delta_impressions = f"+{impressions_variation:.1f}%" if impressions_variation > 0 else f"{impressions_variation:.1f}%" if impressions_variation < 0 else None
             st.metric(
                 "Impressões Totais",
                 f"{total_impressions:,}",
-                delta=f"+{np.random.randint(10, 30)}%"
+                delta=delta_impressions
             )
         
         # Gráficos
@@ -159,8 +201,8 @@ def show_dashboard(components: Dict):
                 color='spend',
                 color_continuous_scale='Blues'
             )
-            fig_spend.update_xaxis(tickangle=45)
-            st.plotly_chart(fig_spend, use_container_width=True)
+            fig_spend.update_xaxes(tickangle=45)
+            st.plotly_chart(fig_spend, width='stretch')
         
         with col2:
             # Gráfico de CTR vs CPC
@@ -173,7 +215,7 @@ def show_dashboard(components: Dict):
                 title="CTR vs CPC (tamanho = impressões)",
                 hover_data=['campaign_name']
             )
-            st.plotly_chart(fig_scatter, use_container_width=True)
+            st.plotly_chart(fig_scatter, width='stretch')
 
 def show_campaigns(components: Dict):
     """Página de listagem e gestão de campanhas"""
@@ -285,7 +327,7 @@ def show_detailed_analysis(components: Dict):
                     hovermode='x unified'
                 )
                 
-                st.plotly_chart(fig_time, use_container_width=True)
+                st.plotly_chart(fig_time, width='stretch')
             
             # Análise de audiência
             st.subheader("👥 Análise de Audiência")
@@ -304,7 +346,7 @@ def show_detailed_analysis(components: Dict):
                             names=list(age_data.keys()),
                             title="Distribuição por Idade"
                         )
-                        st.plotly_chart(fig_age, use_container_width=True)
+                        st.plotly_chart(fig_age, width='stretch')
                 
                 with col2:
                     # Distribuição por gênero
@@ -315,7 +357,206 @@ def show_detailed_analysis(components: Dict):
                             y=list(gender_data.values()),
                             title="Distribuição por Gênero"
                         )
-                        st.plotly_chart(fig_gender, use_container_width=True)
+                        st.plotly_chart(fig_gender, width='stretch')
+
+def show_file_upload(components: Dict):
+    """Página de upload de arquivos para MinIO"""
+    st.title("📤 Upload de Arquivos")
+    
+    minio_storage = components.get('minio_storage')
+    
+    if not minio_storage:
+        st.warning("⚠️ MinIO não configurado. Configure as credenciais no arquivo .env")
+        st.info("""
+        Para configurar o MinIO, adicione as seguintes variáveis no arquivo `.env`:
+        - MINIO_ENDPOINT (ex: localhost:9000)
+        - MINIO_ACCESS_KEY
+        - MINIO_SECRET_KEY
+        - MINIO_SECURE (True/False)
+        - MINIO_BUCKET_NAME (opcional, padrão: meta-ads-analyzer)
+        """)
+        return
+    
+    # Testar conexão
+    if st.button("🔍 Testar Conexão MinIO"):
+        if minio_storage.test_connection():
+            st.success("✅ Conexão com MinIO estabelecida!")
+        else:
+            st.error("❌ Erro na conexão com MinIO")
+    
+    st.divider()
+    
+    # Seção de upload
+    st.subheader("📁 Upload de Arquivo")
+    
+    # Seleção de pasta
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        folder_structure = st.selectbox(
+            "Estrutura de Pasta",
+            [
+                "uploads/",
+                "uploads/reports/",
+                "uploads/campaigns/",
+                "uploads/exports/",
+                "custom/"
+            ],
+            help="Selecione a pasta onde o arquivo será armazenado"
+        )
+    
+    with col2:
+        custom_folder = ""
+        if folder_structure == "custom/":
+            custom_folder = st.text_input(
+                "Pasta Personalizada",
+                placeholder="ex: uploads/2024/01/",
+                help="Digite o caminho da pasta (sem barra inicial)"
+            )
+    
+    # Determinar pasta final
+    if folder_structure == "custom/":
+        target_folder = custom_folder.strip('/') if custom_folder else None
+    else:
+        target_folder = folder_structure.strip('/')
+    
+    # Upload de arquivo
+    uploaded_file = st.file_uploader(
+        "Selecione um arquivo para upload",
+        type=['csv', 'xlsx', 'json', 'txt', 'pdf', 'png', 'jpg', 'jpeg'],
+        help="Arquivos suportados: CSV, Excel, JSON, TXT, PDF, imagens"
+    )
+    
+    if uploaded_file is not None:
+        # Exibir informações do arquivo
+        col1, col2, col3 = st.columns(3)
+        
+        with col1:
+            st.metric("Nome do Arquivo", uploaded_file.name)
+        with col2:
+            file_size = len(uploaded_file.getvalue())
+            st.metric("Tamanho", f"{file_size / 1024:.2f} KB")
+        with col3:
+            st.metric("Tipo", uploaded_file.type or "Desconhecido")
+        
+        # Botão de upload
+        if st.button("⬆️ Fazer Upload", type="primary"):
+            with st.spinner("Fazendo upload do arquivo..."):
+                try:
+                    # Ler dados do arquivo
+                    file_data = uploaded_file.getvalue()
+                    
+                    # Determinar content type
+                    content_type = uploaded_file.type or "application/octet-stream"
+                    
+                    # Criar nome único para o arquivo
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    original_name = uploaded_file.name.encode('ascii', 'ignore').decode('ascii')
+                    # Remover caracteres especiais e substituir por underscore
+                    safe_filename = re.sub(r'[^\w\-.]', '_', original_name)
+                    unique_filename = f"{timestamp}_{safe_filename}"
+                    
+                    # Fazer upload
+                    success = minio_storage.upload_file(
+                        file_data=file_data,
+                        object_name=unique_filename,
+                        bucket_name=components['settings'].MINIO_BUCKET_NAME,
+                        content_type=content_type,
+                        folder=target_folder,
+                        metadata={
+                            'original_name': uploaded_file.name,
+                            'upload_date': datetime.now().isoformat(),
+                            'uploaded_by': st.session_state.get('username', 'unknown')
+                        }
+                    )
+                    
+                    if success:
+                        st.success(f"✅ Arquivo '{uploaded_file.name}' enviado com sucesso!")
+                        st.info(f"📁 Localização: {target_folder}/{unique_filename}" if target_folder else f"📁 Localização: {unique_filename}")
+                    else:
+                        st.error("❌ Erro ao fazer upload do arquivo")
+                        
+                except Exception as e:
+                    st.error(f"❌ Erro ao fazer upload: {str(e)}")
+    
+    st.divider()
+    
+    # Seção de listagem de arquivos
+    st.subheader("📋 Arquivos Armazenados")
+    
+    # Seleção de pasta para listar
+    list_folder = st.selectbox(
+        "Pasta para Listar",
+        [
+            "Todas",
+            "uploads/",
+            "uploads/reports/",
+            "uploads/campaigns/",
+            "uploads/exports/"
+        ]
+    )
+    
+    if st.button("🔄 Atualizar Lista"):
+        st.rerun()
+    
+    # Listar arquivos
+    try:
+        folder_to_list = None if list_folder == "Todas" else list_folder.strip('/')
+        files = minio_storage.list_files(
+            bucket_name=components['settings'].MINIO_BUCKET_NAME,
+            folder=folder_to_list
+        )
+        
+        if files:
+            st.write(f"**Total de arquivos encontrados: {len(files)}**")
+            
+            # Criar DataFrame para exibição
+            files_df = pd.DataFrame(files)
+            files_df['size_kb'] = files_df['size'] / 1024
+            files_df['last_modified'] = pd.to_datetime(files_df['last_modified'])
+            
+            # Exibir tabela
+            display_cols = ['name', 'size_kb', 'last_modified']
+            st.dataframe(
+                files_df[display_cols],
+                use_container_width=True,
+                column_config={
+                    "name": "Nome do Arquivo",
+                    "size_kb": st.column_config.NumberColumn("Tamanho (KB)", format="%.2f"),
+                    "last_modified": st.column_config.DatetimeColumn("Última Modificação")
+                },
+                hide_index=True
+            )
+            
+            # Opção de download
+            if len(files) > 0:
+                selected_file = st.selectbox(
+                    "Selecione um arquivo para download",
+                    [f['name'] for f in files]
+                )
+                
+                if st.button("⬇️ Download"):
+                    with st.spinner("Fazendo download..."):
+                        file_data = minio_storage.download_file(
+                            object_name=selected_file.split('/')[-1],
+                            bucket_name=components['settings'].MINIO_BUCKET_NAME,
+                            folder='/'.join(selected_file.split('/')[:-1]) if '/' in selected_file else None
+                        )
+                        
+                        if file_data:
+                            st.download_button(
+                                label="💾 Baixar Arquivo",
+                                data=file_data,
+                                file_name=selected_file.split('/')[-1],
+                                mime="application/octet-stream"
+                            )
+                        else:
+                            st.error("❌ Erro ao fazer download do arquivo")
+        else:
+            st.info("📭 Nenhum arquivo encontrado nesta pasta")
+            
+    except Exception as e:
+        st.error(f"❌ Erro ao listar arquivos: {str(e)}")
 
 def show_chat_assistant(components: Dict):
     """Chat assistant integrado via webhook"""
@@ -357,7 +598,7 @@ def show_settings(components: Dict):
     """Página de configurações"""
     st.title("⚙️ Configurações")
     
-    tab1, tab2, tab3 = st.tabs(["API Meta", "Webhook", "Banco de Dados"])
+    tab1, tab2, tab3, tab4 = st.tabs(["API Meta", "Webhook", "Banco de Dados", "MinIO Storage"])
     
     with tab1:
         st.subheader("🔑 Configurações da API Meta")
@@ -405,6 +646,51 @@ def show_settings(components: Dict):
                     st.metric("Último Update", stats.get('last_update', 'N/A'))
         else:
             st.error("❌ Erro na conexão com PostgreSQL")
+    
+    with tab4:
+        st.subheader("🗄️ Configurações do MinIO Storage")
+        
+        minio_storage = components.get('minio_storage')
+        
+        if minio_storage:
+            if minio_storage.test_connection():
+                st.success("✅ Conexão com MinIO estabelecida!")
+                
+                # Listar buckets
+                buckets = minio_storage.list_buckets()
+                if buckets:
+                    st.write("**Buckets disponíveis:**")
+                    for bucket in buckets:
+                        st.write(f"- {bucket}")
+                else:
+                    st.info("Nenhum bucket encontrado")
+                
+                # Criar novo bucket
+                st.divider()
+                st.write("**Criar Novo Bucket**")
+                new_bucket = st.text_input("Nome do Bucket")
+                if st.button("Criar Bucket"):
+                    if new_bucket:
+                        if minio_storage.create_bucket(new_bucket):
+                            st.success(f"✅ Bucket '{new_bucket}' criado com sucesso!")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ Erro ao criar bucket '{new_bucket}'")
+                    else:
+                        st.warning("Digite um nome para o bucket")
+            else:
+                st.error("❌ Erro na conexão com MinIO")
+        else:
+            st.warning("⚠️ MinIO não configurado")
+            st.info("""
+            Configure as seguintes variáveis no arquivo `.env`:
+            - MINIO_ENDPOINT (ex: localhost:9000)
+            - MINIO_ACCESS_KEY
+            - MINIO_SECRET_KEY
+            - MINIO_SECURE (True/False)
+            - MINIO_BUCKET_NAME (opcional)
+            - MINIO_REGION (opcional)
+            """)
 
 if __name__ == "__main__":
     main()
