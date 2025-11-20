@@ -51,6 +51,21 @@ class Settings:
     MINIO_BUCKET_NAME: str = os.getenv('MINIO_BUCKET_NAME', 'meta-ads-analyzer')
     MINIO_REGION: Optional[str] = os.getenv('MINIO_REGION')
     
+    # OpenAI para Agentes LangGraph
+    OPENAI_API_KEY: Optional[str] = os.getenv('OPENAI_API_KEY')
+    
+    # LangSmith para Tracing (Opcional)
+    LANGSMITH_API_KEY: Optional[str] = os.getenv('LANGSMITH_API_KEY')
+    LANGSMITH_PROJECT: Optional[str] = os.getenv('LANGSMITH_PROJECT', 'meta-ads-analyzer')
+    
+    # Meta Ads - Account ID selecionado (Opcional)
+    META_SELECTED_ACCOUNT_ID: Optional[str] = os.getenv('META_SELECTED_ACCOUNT_ID')
+    
+    # AssemblyAI para transcrição de vídeos
+    ASSEMBLYAI_API_KEY: Optional[str] = os.getenv('ASSEMBLYAI_API_KEY')
+    ASSEMBLYAI_WEBHOOK_URL: Optional[str] = os.getenv('ASSEMBLYAI_WEBHOOK_URL')
+    ASSEMBLYAI_WEBHOOK_SECRET: Optional[str] = os.getenv('ASSEMBLYAI_WEBHOOK_SECRET')
+    
     def __post_init__(self):
         """Validações pós-inicialização"""
         if not self.META_ACCESS_TOKEN:
@@ -67,3 +82,12 @@ class Settings:
         
         if not self.MINIO_SECRET_KEY:
             print("⚠️  MINIO_SECRET_KEY não configurado")
+        
+        if not self.OPENAI_API_KEY:
+            print("⚠️  OPENAI_API_KEY não configurado - Agentes LangGraph não funcionarão")
+        
+        if self.LANGSMITH_API_KEY and not self.LANGSMITH_PROJECT:
+            print("⚠️  LANGSMITH_API_KEY configurado mas LANGSMITH_PROJECT não definido")
+        
+        if not self.ASSEMBLYAI_API_KEY:
+            print("⚠️  ASSEMBLYAI_API_KEY não configurado - Transcrição de vídeos não funcionará")

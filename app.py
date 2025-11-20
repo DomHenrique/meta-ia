@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 from datetime import datetime, timedelta
 import requests
 from typing import Dict, List, Optional
+from pathlib import Path
 import json
 import re
 
@@ -19,9 +20,15 @@ from src.auth.jwt_auth import JWTAuth
 from src.database.db_manager import DatabaseManager
 from src.api.meta_ads_api import MetaAdsAPI
 from src.chat.webhook_chat import WebhookChat
+from src.agents.interface import LangGraphChatInterface
 from src.utils.data_processor import DataProcessor
 from src.config.settings import Settings
 from src.storage.minio_storage import MinIOStorage
+from src.services.assemblyai_service import AssemblyAIService
+from src.services.assemblyai_webhook_handler import AssemblyAIWebhookHandler
+from src.services.assemblyai_retry_service import AssemblyAIRetryService
+from src.agents.nodes.creative_analyzer_agent import CreativeAnalyzerAgent
+import uuid
 
 # Configuração da página
 st.set_page_config(
@@ -38,9 +45,25 @@ def init_components():
     settings = Settings()
     db_manager = DatabaseManager(settings.DATABASE_URL)
     jwt_auth = JWTAuth(settings.JWT_SECRET_KEY)
-    meta_api = MetaAdsAPI(settings.META_ACCESS_TOKEN)
-    webhook_chat = WebhookChat(settings.WEBHOOK_URL)
+    
+    # Inicializar Meta API com account ID selecionado se disponível
+    meta_api = MetaAdsAPI(
+        access_token=settings.META_ACCESS_TOKEN,
+        selected_account_id=settings.META_SELECTED_ACCOUNT_ID
+    )
+    
     data_processor = DataProcessor()
+    
+    # Inicializar LangGraphChatInterface se OpenAI estiver configurado
+    langgraph_chat = None
+    if settings.OPENAI_API_KEY:
+        try:
+            langgraph_chat = LangGraphChatInterface(meta_api=meta_api, db_manager=db_manager)
+        except Exception as e:
+            st.warning(f"⚠️ Erro ao inicializar LangGraph Chat: {e}. Usando WebhookChat como fallback.")
+    
+    # Inicializar WebhookChat como fallback
+    webhook_chat = WebhookChat(settings.WEBHOOK_URL)
     
     # Inicializar MinIO Storage se configurado
     minio_storage = None
@@ -57,15 +80,114 @@ def init_components():
         except Exception as e:
             st.error(f"Erro ao inicializar MinIO: {e}")
     
+    # Inicializar AssemblyAI Service se configurado
+    assemblyai_service = None
+    if settings.ASSEMBLYAI_API_KEY:
+        try:
+            assemblyai_service = AssemblyAIService(
+                api_key=settings.ASSEMBLYAI_API_KEY,
+                webhook_url=settings.ASSEMBLYAI_WEBHOOK_URL
+            )
+        except Exception as e:
+            st.warning(f"⚠️ Erro ao inicializar AssemblyAI: {e}")
+    
+    # Inicializar Creative Analyzer Agent se OpenAI estiver configurado
+    creative_analyzer = None
+    if settings.OPENAI_API_KEY:
+        try:
+            creative_analyzer = CreativeAnalyzerAgent()
+        except Exception as e:
+            st.warning(f"⚠️ Erro ao inicializar Creative Analyzer: {e}")
+    
+    # Inicializar Webhook Handler para AssemblyAI
+    assemblyai_webhook_handler = None
+    assemblyai_retry_service = None
+    if settings.ASSEMBLYAI_API_KEY:
+        try:
+            assemblyai_webhook_handler = AssemblyAIWebhookHandler(
+                db_manager=db_manager,
+                webhook_secret=settings.ASSEMBLYAI_WEBHOOK_SECRET
+            )
+            
+            # Inicializar serviço de retry se AssemblyAI service estiver disponível
+            if assemblyai_service:
+                assemblyai_retry_service = AssemblyAIRetryService(
+                    db_manager=db_manager,
+                    assemblyai_service=assemblyai_service,
+                    max_retries=3
+                )
+        except Exception as e:
+            st.warning(f"⚠️ Erro ao inicializar AssemblyAI Webhook Handler: {e}")
+    
     return {
         'settings': settings,
         'db_manager': db_manager,
         'jwt_auth': jwt_auth,
         'meta_api': meta_api,
+        'langgraph_chat': langgraph_chat,
         'webhook_chat': webhook_chat,
         'data_processor': data_processor,
-        'minio_storage': minio_storage
+        'minio_storage': minio_storage,
+        'assemblyai_service': assemblyai_service,
+        'assemblyai_webhook_handler': assemblyai_webhook_handler,
+        'assemblyai_retry_service': assemblyai_retry_service,
+        'creative_analyzer': creative_analyzer
     }
+
+
+def _render_selected_account_header(components: Dict):
+    """Renderiza o nome da conta de anúncios selecionada como subheader (H3).
+
+    Procura a conta em `st.session_state.selected_ad_account` ou via API.
+    """
+    try:
+        acct = st.session_state.get('selected_ad_account')
+        name = None
+        if acct and isinstance(acct, dict):
+            name = acct.get('name')
+        if not name and components.get('meta_api'):
+            try:
+                accounts = components['meta_api'].get_ad_accounts()
+                sel_id = components['meta_api'].selected_account_id or components['settings'].META_SELECTED_ACCOUNT_ID
+                for a in accounts:
+                    if a.get('id') and sel_id and (sel_id in a.get('id') or a.get('id') in str(sel_id)):
+                        name = a.get('name')
+                        break
+            except Exception:
+                name = None
+
+        if name:
+            st.subheader(f"Conta de Anúncios: {name}")
+    except Exception:
+        pass
+
+
+def _get_current_ad_account_id(components: Dict) -> Optional[str]:
+    """Retorna o ad account id atualmente selecionado na sessão (normalizado sem 'act_')."""
+    try:
+        acct = st.session_state.get('selected_ad_account')
+        if acct and isinstance(acct, dict):
+            aid = acct.get('id')
+            if aid and isinstance(aid, str) and aid.startswith('act_'):
+                return aid.replace('act_', '')
+            return aid
+
+        # fallback para meta_api.selected_account_id ou settings
+        if components.get('meta_api') and getattr(components['meta_api'], 'selected_account_id', None):
+            aid = components['meta_api'].selected_account_id
+            if aid and isinstance(aid, str) and aid.startswith('act_'):
+                return aid.replace('act_', '')
+            return aid
+
+        if components.get('settings') and getattr(components['settings'], 'META_SELECTED_ACCOUNT_ID', None):
+            aid = components['settings'].META_SELECTED_ACCOUNT_ID
+            if aid and isinstance(aid, str) and aid.startswith('act_'):
+                return aid.replace('act_', '')
+            return aid
+
+        return None
+    except Exception:
+        return None
 
 def main():
     """Função principal da aplicação"""
@@ -73,7 +195,47 @@ def main():
     
     # Sidebar para navegação
     st.sidebar.title("🚀 Meta Ads Analyzer")
-    
+    # Seletor de Conta de Anúncios
+    try:
+        accounts = components['meta_api'].get_ad_accounts() if components.get('meta_api') else []
+    except Exception:
+        accounts = []
+
+    if 'selected_ad_account' not in st.session_state:
+        sel = None
+        if components['settings'].META_SELECTED_ACCOUNT_ID:
+            for a in accounts:
+                aid = a.get('id')
+                if aid and (components['settings'].META_SELECTED_ACCOUNT_ID in aid or aid in components['settings'].META_SELECTED_ACCOUNT_ID):
+                    sel = a
+                    break
+        if not sel and accounts:
+            sel = accounts[0]
+        st.session_state.selected_ad_account = sel
+
+    if accounts:
+        selected = st.sidebar.selectbox(
+            "Conta de Anúncios",
+            options=accounts,
+            format_func=lambda x: x.get('name', str(x)),
+            index=next((i for i,a in enumerate(accounts) if a==st.session_state.selected_ad_account), 0)
+        )
+
+        if selected:
+            st.session_state.selected_ad_account = selected
+            selected_id = selected.get('id')
+            if selected_id and selected_id.startswith('act_'):
+                normalized = selected_id.replace('act_', '')
+            else:
+                normalized = selected_id
+            try:
+                components['meta_api'].selected_account_id = normalized
+                components['settings'].META_SELECTED_ACCOUNT_ID = normalized
+            except Exception:
+                pass
+    else:
+        st.sidebar.info("Nenhuma conta de anúncios encontrada para o token configurado.")
+
     # Verificação de autenticação
     if 'authenticated' not in st.session_state:
         st.session_state.authenticated = False
@@ -85,7 +247,7 @@ def main():
     # Menu principal
     page = st.sidebar.selectbox(
         "Navegação",
-        ["Dashboard", "Campanhas", "Análise Detalhada", "Upload de Arquivos", "Chat Assistant", "Configurações"]
+        ["Dashboard", "Campanhas", "Análise Detalhada", "Upload de Arquivos", "Chat Assistant", "Planejador de Campanhas", "Configurações"]
     )
     
     # Roteamento de páginas
@@ -99,6 +261,8 @@ def main():
         show_file_upload(components)
     elif page == "Chat Assistant":
         show_chat_assistant(components)
+    elif page == "Planejador de Campanhas":
+        show_campaign_planner(components)
     elif page == "Configurações":
         show_settings(components)
 
@@ -123,12 +287,14 @@ def show_login_page(jwt_auth: JWTAuth):
 def show_dashboard(components: Dict):
     """Dashboard principal com métricas gerais"""
     st.title("📊 Dashboard - Meta Ads")
+    _render_selected_account_header(components)
     
     # Métricas principais
     col1, col2, col3, col4 = st.columns(4)
     
     # Buscar dados das campanhas
-    campaigns_data = components['meta_api'].get_campaigns_summary()
+    current_ad_account = _get_current_ad_account_id(components)
+    campaigns_data = components['meta_api'].get_campaigns_summary(ad_account_id=current_ad_account)
     
     if not campaigns_data:
         st.warning("⚠️ Nenhuma campanha encontrada. Verifique se:")
@@ -142,8 +308,8 @@ def show_dashboard(components: Dict):
         processed_data = components['data_processor'].process_campaigns_data(campaigns_data)
         
         # Buscar dados comparativos da API
-        comparison_data = components['meta_api'].get_insights_comparison(days_current=30, days_previous=30)
-        campaigns_comparison = components['meta_api'].get_campaigns_count_comparison()
+        comparison_data = components['meta_api'].get_insights_comparison(ad_account_id=current_ad_account, days_current=30, days_previous=30)
+        campaigns_comparison = components['meta_api'].get_campaigns_count_comparison(ad_account_id=current_ad_account)
         
         variations = comparison_data.get('variations', {})
         campaigns_variation = campaigns_comparison.get('variation', 0)
@@ -220,6 +386,7 @@ def show_dashboard(components: Dict):
 def show_campaigns(components: Dict):
     """Página de listagem e gestão de campanhas"""
     st.title("🎯 Campanhas Meta Ads")
+    _render_selected_account_header(components)
     
     # Filtros
     col1, col2, col3 = st.columns(3)
@@ -244,10 +411,12 @@ def show_campaigns(components: Dict):
         )
     
     # Buscar e exibir campanhas
+    current_ad_account = _get_current_ad_account_id(components)
     campaigns = components['meta_api'].get_campaigns(
         date_range=date_range,
         status=status_filter,
-        objective=objective_filter
+        objective=objective_filter,
+        ad_account_id=current_ad_account
     )
     
     if campaigns:
@@ -277,9 +446,11 @@ def show_campaigns(components: Dict):
 def show_detailed_analysis(components: Dict):
     """Página de análise detalhada"""
     st.title("🔍 Análise Detalhada")
+    _render_selected_account_header(components)
     
     # Seleção de campanha para análise
-    campaigns = components['meta_api'].get_campaigns_list()
+    current_ad_account = _get_current_ad_account_id(components)
+    campaigns = components['meta_api'].get_campaigns(ad_account_id=current_ad_account)
     
     if campaigns:
         selected_campaign = st.selectbox(
@@ -362,6 +533,7 @@ def show_detailed_analysis(components: Dict):
 def show_file_upload(components: Dict):
     """Página de upload de arquivos para MinIO"""
     st.title("📤 Upload de Arquivos")
+    _render_selected_account_header(components)
     
     minio_storage = components.get('minio_storage')
     
@@ -423,8 +595,8 @@ def show_file_upload(components: Dict):
     # Upload de arquivo
     uploaded_file = st.file_uploader(
         "Selecione um arquivo para upload",
-        type=['csv', 'xlsx', 'json', 'txt', 'pdf', 'png', 'jpg', 'jpeg'],
-        help="Arquivos suportados: CSV, Excel, JSON, TXT, PDF, imagens"
+        type=['csv', 'xlsx', 'json', 'txt', 'pdf', 'png', 'jpg', 'jpeg', 'mp4', 'mov', 'avi', 'webm', 'mkv'],
+        help="Arquivos suportados: CSV, Excel, JSON, TXT, PDF, imagens (PNG, JPG) e vídeos (MP4, MOV, AVI, WEBM, MKV)"
     )
     
     if uploaded_file is not None:
@@ -456,7 +628,13 @@ def show_file_upload(components: Dict):
                     safe_filename = re.sub(r'[^\w\-.]', '_', original_name)
                     unique_filename = f"{timestamp}_{safe_filename}"
                     
-                    # Fazer upload
+                    # Detectar tipo de mídia
+                    file_extension = uploaded_file.name.lower().split('.')[-1] if '.' in uploaded_file.name else ''
+                    is_video = file_extension in ['mp4', 'mov', 'avi', 'webm', 'mkv'] or 'video' in content_type.lower()
+                    is_image = file_extension in ['png', 'jpg', 'jpeg', 'gif', 'webp'] or 'image' in content_type.lower()
+                    
+                    # Fazer upload para MinIO
+                    storage_path = f"{target_folder}/{unique_filename}" if target_folder else unique_filename
                     success = minio_storage.upload_file(
                         file_data=file_data,
                         object_name=unique_filename,
@@ -470,14 +648,171 @@ def show_file_upload(components: Dict):
                         }
                     )
                     
-                    if success:
-                        st.success(f"✅ Arquivo '{uploaded_file.name}' enviado com sucesso!")
-                        st.info(f"📁 Localização: {target_folder}/{unique_filename}" if target_folder else f"📁 Localização: {unique_filename}")
-                    else:
+                    if not success:
                         st.error("❌ Erro ao fazer upload do arquivo")
+                        return
+                    
+                    st.success(f"✅ Arquivo '{uploaded_file.name}' enviado com sucesso!")
+                    st.info(f"📁 Localização: {storage_path}")
+                    
+                    # Processar criativo se for vídeo ou imagem
+                    if is_video or is_image:
+                        creative_id = str(uuid.uuid4())
+                        media_type = 'video' if is_video else 'image'
+                        
+                        # Salvar criativo no banco
+                        db_manager = components.get('db_manager')
+                        if db_manager:
+                            db_manager.save_creative(
+                                creative_id=creative_id,
+                                file_name=uploaded_file.name,
+                                file_type=content_type,
+                                file_size=len(file_data),
+                                storage_path=storage_path,
+                                storage_url=None,  # Pode ser preenchido depois se MinIO tiver URL pública
+                                media_type=media_type,
+                                uploaded_by=st.session_state.get('username', 'unknown'),
+                                metadata={
+                                    'original_name': uploaded_file.name,
+                                    'upload_date': datetime.now().isoformat(),
+                                    'folder': target_folder
+                                }
+                            )
+                        
+                        # Processar vídeo (transcrição)
+                        if is_video:
+                            st.info("🎬 Vídeo detectado! Iniciando transcrição...")
+                            assemblyai_service = components.get('assemblyai_service')
+                            
+                            if assemblyai_service:
+                                # Construir URL do webhook com metadados
+                                webhook_url = components['settings'].ASSEMBLYAI_WEBHOOK_URL
+                                if webhook_url:
+                                    from urllib.parse import urlencode
+                                    metadata_params = {
+                                        'creative_id': creative_id,
+                                        'file_name': uploaded_file.name
+                                    }
+                                    webhook_url = f"{webhook_url}?{urlencode(metadata_params)}"
+                                
+                                # Submeter transcrição
+                                transcript_result = assemblyai_service.transcribe_video_from_bytes(
+                                    file_data=file_data,
+                                    filename=uploaded_file.name,
+                                    webhook_url=webhook_url,
+                                    metadata={
+                                        'creative_id': creative_id,
+                                        'file_name': uploaded_file.name,
+                                        'uploaded_by': st.session_state.get('username', 'unknown')
+                                    }
+                                )
+                                
+                                if transcript_result and transcript_result.get('transcript_id'):
+                                    transcript_id = transcript_result['transcript_id']
+                                    
+                                    # Atualizar criativo com ID da transcrição
+                                    if db_manager:
+                                        db_manager.update_creative_transcription(
+                                            creative_id=creative_id,
+                                            transcript_id=transcript_id,
+                                            transcript_status='queued'
+                                        )
+                                    
+                                    st.success(f"✅ Transcrição submetida! ID: {transcript_id}")
+                                    st.info("⏳ A transcrição será processada em segundo plano. Você receberá uma notificação quando estiver pronta.")
+                                    
+                                    # Opcional: aguardar transcrição (pode demorar)
+                                    if st.checkbox("Aguardar transcrição agora (pode demorar alguns minutos)"):
+                                        with st.spinner("Aguardando transcrição..."):
+                                            final_result = assemblyai_service.wait_for_transcription(
+                                                transcript_id,
+                                                timeout=300
+                                            )
+                                            
+                                            if final_result and final_result.get('status') == 'completed':
+                                                transcript_text = final_result.get('text', '')
+                                                confidence = final_result.get('confidence')
+                                                
+                                                if db_manager:
+                                                    db_manager.update_creative_transcription(
+                                                        creative_id=creative_id,
+                                                        transcript_id=transcript_id,
+                                                        transcript_text=transcript_text,
+                                                        transcript_status='completed',
+                                                        transcript_confidence=confidence
+                                                    )
+                                                
+                                                st.success("✅ Transcrição concluída!")
+                                                with st.expander("📝 Ver Transcrição"):
+                                                    st.write(transcript_text)
+                                            else:
+                                                st.warning("⏳ Transcrição ainda em processamento. Verifique depois.")
+                                else:
+                                    st.error("❌ Erro ao submeter transcrição")
+                            else:
+                                st.warning("⚠️ AssemblyAI não configurado. Configure ASSEMBLYAI_API_KEY no .env")
+                        
+                        # Processar imagem (análise)
+                        elif is_image:
+                            st.info("🖼️ Imagem detectada! Iniciando análise...")
+                            creative_analyzer = components.get('creative_analyzer')
+                            
+                            if creative_analyzer:
+                                with st.spinner("Analisando imagem com IA..."):
+                                    analysis_result = creative_analyzer.analyze_image_from_bytes(
+                                        image_bytes=file_data,
+                                        context=f"Arquivo: {uploaded_file.name}"
+                                    )
+                                    
+                                    if analysis_result.get('success'):
+                                        analysis_text = analysis_result.get('analysis', '')
+                                        
+                                        # Extrair palavras-chave (simples - pode ser melhorado)
+                                        keywords = extract_keywords_from_analysis(analysis_text)
+                                        
+                                        # Atualizar criativo com análise
+                                        if db_manager:
+                                            db_manager.update_creative_analysis(
+                                                creative_id=creative_id,
+                                                analysis_text=analysis_text,
+                                                analysis_keywords=', '.join(keywords) if keywords else None,
+                                                analysis_quality_score=None  # Pode ser calculado depois
+                                            )
+                                        
+                                        st.success("✅ Análise concluída!")
+                                        with st.expander("📊 Ver Análise Completa"):
+                                            st.markdown(analysis_text)
+                                        
+                                        if keywords:
+                                            st.info(f"🏷️ Palavras-chave: {', '.join(keywords[:10])}")
+                                    else:
+                                        st.error(f"❌ Erro na análise: {analysis_result.get('error')}")
+                            else:
+                                st.warning("⚠️ Creative Analyzer não disponível. Configure OPENAI_API_KEY no .env")
+                        
+                        st.success(f"💾 Criativo salvo no banco de dados com ID: {creative_id}")
                         
                 except Exception as e:
                     st.error(f"❌ Erro ao fazer upload: {str(e)}")
+                    if components['settings'].DEBUG:
+                        import traceback
+                        with st.expander("🔍 Detalhes do Erro"):
+                            st.code(traceback.format_exc())
+
+def extract_keywords_from_analysis(analysis_text: str) -> List[str]:
+    """Extrai palavras-chave simples de uma análise (pode ser melhorado)"""
+    # Palavras comuns a ignorar
+    stop_words = {'o', 'a', 'os', 'as', 'um', 'uma', 'de', 'do', 'da', 'dos', 'das', 
+                  'em', 'no', 'na', 'nos', 'nas', 'para', 'com', 'por', 'que', 'e', 'ou'}
+    
+    # Extrair palavras (simples)
+    words = re.findall(r'\b\w+\b', analysis_text.lower())
+    keywords = [w for w in words if len(w) > 3 and w not in stop_words]
+    
+    # Contar frequência e retornar mais comuns
+    from collections import Counter
+    word_counts = Counter(keywords)
+    return [word for word, count in word_counts.most_common(20)]
     
     st.divider()
     
@@ -559,46 +894,721 @@ def show_file_upload(components: Dict):
         st.error(f"❌ Erro ao listar arquivos: {str(e)}")
 
 def show_chat_assistant(components: Dict):
-    """Chat assistant integrado via webhook"""
-    st.title("💬 Chat Assistant")
+    """Chat assistant integrado com agentes LangGraph"""
+    st.title("💬 Chat Assistant com Agentes IA")
+    _render_selected_account_header(components)
     
-    st.info("💡 Faça perguntas sobre suas campanhas e obtenha insights automatizados!")
+    langgraph_chat = components.get('langgraph_chat')
+    webhook_chat = components.get('webhook_chat')
     
-    # Histórico do chat
-    if 'chat_history' not in st.session_state:
-        st.session_state.chat_history = []
+    # Verificar qual sistema de chat está disponível
+    use_agents = langgraph_chat is not None
     
-    # Exibir histórico
-    for message in st.session_state.chat_history:
-        with st.chat_message(message["role"]):
-            st.write(message["content"])
+    if use_agents:
+        st.success("🤖 Modo Agentes IA ativo - Usando LangGraph")
+        st.info("💡 Você pode criar campanhas, analisar dados, fazer perguntas e muito mais!")
+    else:
+        st.warning("⚠️ Agentes IA não disponíveis (OPENAI_API_KEY não configurado)")
+        st.info("💡 Usando WebhookChat como fallback. Configure OPENAI_API_KEY para usar agentes inteligentes.")
+    
+    # Gerenciar thread_id por sessão
+    if 'chat_thread_id' not in st.session_state:
+        import uuid
+        st.session_state.chat_thread_id = str(uuid.uuid4())
+    
+    # Criar session_info com dados do usuário
+    session_info = {
+        'user_id': st.session_state.get('username', 'unknown'),
+        'username': st.session_state.get('username', 'unknown'),
+        'conversation_id': st.session_state.chat_thread_id,
+        'session_id': st.session_state.chat_thread_id
+    }
+    
+    # Carregar histórico do banco de dados se usando agentes
+    if use_agents and components.get('db_manager'):
+        db_history = components['db_manager'].get_chat_history(st.session_state.chat_thread_id)
+        
+        # Exibir histórico do banco
+        for msg in db_history:
+            role = msg.get('message_role', 'user')
+            content = msg.get('message_content', '')
+            with st.chat_message(role):
+                st.write(content)
+    else:
+        # Usar histórico em memória como fallback
+        if 'chat_history' not in st.session_state:
+            st.session_state.chat_history = []
+        
+        for message in st.session_state.chat_history:
+            with st.chat_message(message["role"]):
+                st.write(message["content"])
+    
+    # Botão para limpar histórico
+    col1, col2 = st.columns([1, 4])
+    with col1:
+        if st.button("🗑️ Limpar Chat"):
+            if use_agents and components.get('db_manager'):
+                components['db_manager'].delete_chat_history(st.session_state.chat_thread_id)
+            else:
+                st.session_state.chat_history = []
+            st.session_state.chat_thread_id = str(uuid.uuid4())
+            st.rerun()
+    
+    # Obter dados de campanhas para contexto (se disponível)
+    campaigns_data = None
+    if components.get('meta_api'):
+        try:
+            current_ad_account = _get_current_ad_account_id(components)
+            campaigns_data = components['meta_api'].get_campaigns_summary(ad_account_id=current_ad_account)
+        except:
+            pass
     
     # Input do usuário
     if prompt := st.chat_input("Digite sua pergunta sobre as campanhas..."):
         # Adicionar mensagem do usuário
-        st.session_state.chat_history.append({"role": "user", "content": prompt})
-        
         with st.chat_message("user"):
             st.write(prompt)
         
-        # Processar resposta via webhook
+        # Processar resposta
         with st.chat_message("assistant"):
-            with st.spinner("Processando..."):
-                response = components['webhook_chat'].send_message(prompt)
+            with st.spinner("🤔 Processando com agentes IA..." if use_agents else "⏳ Processando..."):
+                try:
+                    if use_agents:
+                        # Adicionar dados de campanhas ao session_info para contexto
+                        if campaigns_data:
+                            session_info['campaigns_data'] = campaigns_data
+                            session_info['campaigns_count'] = len(campaigns_data)
+                        
+                        # Usar LangGraphChatInterface
+                        response = langgraph_chat.send_message(prompt, session_info=session_info)
+                        
+                        if response:
+                            st.write(response)
+                        else:
+                            error_msg = "Desculpe, não consegui processar sua pergunta no momento."
+                            st.write(error_msg)
+                    else:
+                        # Fallback para WebhookChat
+                        response = webhook_chat.send_message(prompt)
+                        
+                        if response:
+                            st.write(response)
+                            # Salvar no histórico em memória
+                            if 'chat_history' not in st.session_state:
+                                st.session_state.chat_history = []
+                            st.session_state.chat_history.append({"role": "user", "content": prompt})
+                            st.session_state.chat_history.append({"role": "assistant", "content": response})
+                        else:
+                            error_msg = "Desculpe, não consegui processar sua pergunta no momento."
+                            st.write(error_msg)
+                            if 'chat_history' not in st.session_state:
+                                st.session_state.chat_history = []
+                            st.session_state.chat_history.append({"role": "user", "content": prompt})
+                            st.session_state.chat_history.append({"role": "assistant", "content": error_msg})
                 
-                if response:
-                    st.write(response)
-                    st.session_state.chat_history.append({"role": "assistant", "content": response})
+                except Exception as e:
+                    error_msg = f"❌ Erro ao processar: {str(e)}"
+                    st.error(error_msg)
+                    
+                    # Log detalhado do erro (apenas em modo debug)
+                    if components['settings'].DEBUG:
+                        import traceback
+                        with st.expander("🔍 Detalhes do Erro (Debug)"):
+                            st.code(traceback.format_exc())
+                    
+                    # Tentar fallback para webhook se agentes falharem
+                    if use_agents and webhook_chat and webhook_chat.webhook_url:
+                        st.info("🔄 Tentando fallback para WebhookChat...")
+                        try:
+                            fallback_response = webhook_chat.send_message(prompt)
+                            if fallback_response and not fallback_response.startswith("❌"):
+                                st.success("✅ Resposta via WebhookChat:")
+                                st.write(fallback_response)
+                        except Exception as fallback_error:
+                            st.error(f"❌ Fallback também falhou: {str(fallback_error)}")
+
+def show_creatives(components: Dict):
+    """Página para consultar e visualizar criativos (vídeos e imagens)"""
+    st.title("🎬 Criativos - Vídeos e Imagens")
+    
+    db_manager = components.get('db_manager')
+    
+    if not db_manager:
+        st.error("❌ Banco de dados não configurado")
+        return
+    
+    # Filtros
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        media_type_filter = st.selectbox(
+            "Tipo de Mídia",
+            ["Todos", "Vídeo", "Imagem"]
+        )
+    
+    with col2:
+        status_filter = st.selectbox(
+            "Status",
+            ["Todos", "Concluído", "Processando", "Pendente", "Erro"]
+        )
+    
+    with col3:
+        limit_filter = st.number_input(
+            "Limite de Resultados",
+            min_value=10,
+            max_value=100,
+            value=20,
+            step=10
+        )
+    
+    # Converter filtros
+    media_type = None if media_type_filter == "Todos" else ("video" if media_type_filter == "Vídeo" else "image")
+    status = None if status_filter == "Todos" else status_filter.lower()
+    
+    # Buscar criativos
+    if st.button("🔍 Buscar Criativos", type="primary"):
+        st.rerun()
+    
+    try:
+        creatives = db_manager.list_creatives(
+            media_type=media_type,
+            status=status,
+            limit=limit_filter
+        )
+        
+        if not creatives:
+            st.info("📭 Nenhum criativo encontrado com os filtros selecionados.")
+            return
+        
+        st.success(f"📊 {len(creatives)} criativo(s) encontrado(s)")
+        
+        # Exibir criativos
+        for creative in creatives:
+            with st.expander(
+                f"{'🎬' if creative['media_type'] == 'video' else '🖼️'} {creative['file_name']} - {creative['status']}",
+                expanded=False
+            ):
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.write(f"**ID:** `{creative['creative_id']}`")
+                    st.write(f"**Tipo:** {creative['media_type']}")
+                    st.write(f"**Tamanho:** {creative['file_size'] / 1024:.2f} KB")
+                
+                with col2:
+                    st.write(f"**Status:** {creative['status']}")
+                    st.write(f"**Upload:** {creative['uploaded_at']}")
+                    if creative.get('processed_at'):
+                        st.write(f"**Processado:** {creative['processed_at']}")
+                
+                with col3:
+                    st.write(f"**Upload por:** {creative.get('uploaded_by', 'N/A')}")
+                    if creative.get('storage_path'):
+                        st.write(f"**Caminho:** `{creative['storage_path']}`")
+                
+                st.divider()
+                
+                # Conteúdo específico por tipo
+                if creative['media_type'] == 'video':
+                    # Informações de transcrição
+                    st.subheader("📝 Transcrição")
+                    
+                    if creative.get('transcript_id'):
+                        col1, col2 = st.columns(2)
+                        with col1:
+                            st.metric("Transcript ID", creative['transcript_id'])
+                        with col2:
+                            if creative.get('transcript_status'):
+                                status_emoji = "✅" if creative['transcript_status'] == 'completed' else "⏳" if creative['transcript_status'] == 'processing' else "❌"
+                                st.metric("Status", f"{status_emoji} {creative['transcript_status']}")
+                        
+                        if creative.get('transcript_confidence'):
+                            st.metric("Confiança", f"{creative['transcript_confidence']:.2%}")
+                        
+                        if creative.get('transcript_text'):
+                            # Estatísticas da transcrição
+                            word_count = len(creative['transcript_text'].split())
+                            char_count = len(creative['transcript_text'])
+                            
+                            col1, col2, col3 = st.columns(3)
+                            with col1:
+                                st.metric("Palavras", word_count)
+                            with col2:
+                                st.metric("Caracteres", char_count)
+                            with col3:
+                                if creative.get('transcript_confidence'):
+                                    st.metric("Confiança", f"{creative['transcript_confidence']:.2%}")
+                            
+                            # Visualização da transcrição
+                            tab1, tab2 = st.tabs(["📄 Transcrição", "📊 Análise"])
+                            
+                            with tab1:
+                                st.text_area(
+                                    "Texto Transcrito",
+                                    creative['transcript_text'],
+                                    height=300,
+                                    disabled=True,
+                                    key=f"transcript_{creative['creative_id']}"
+                                )
+                                
+                                # Botão para copiar
+                                st.download_button(
+                                    "💾 Baixar Transcrição",
+                                    data=creative['transcript_text'],
+                                    file_name=f"{creative['file_name']}_transcript.txt",
+                                    mime="text/plain"
+                                )
+                            
+                            with tab2:
+                                # Análise básica da transcrição
+                                words = creative['transcript_text'].lower().split()
+                                
+                                # Palavras mais frequentes
+                                from collections import Counter
+                                word_freq = Counter(words)
+                                top_words = word_freq.most_common(20)
+                                
+                                st.write("**Palavras mais frequentes:**")
+                                word_df = pd.DataFrame(top_words, columns=['Palavra', 'Frequência'])
+                                st.dataframe(word_df, use_container_width=True, hide_index=True)
+                                
+                                # Estatísticas adicionais
+                                sentences = creative['transcript_text'].split('.')
+                                avg_sentence_length = sum(len(s.split()) for s in sentences) / len(sentences) if sentences else 0
+                                
+                                col1, col2 = st.columns(2)
+                                with col1:
+                                    st.metric("Sentenças", len([s for s in sentences if s.strip()]))
+                                with col2:
+                                    st.metric("Média de Palavras/Sentença", f"{avg_sentence_length:.1f}")
+                        else:
+                            if creative['transcript_status'] == 'processing':
+                                st.info("⏳ Transcrição em processamento...")
+                            elif creative['transcript_status'] == 'error':
+                                st.error("❌ Erro na transcrição")
+                            else:
+                                st.warning("⚠️ Transcrição ainda não disponível")
+                    else:
+                        st.info("📭 Nenhuma transcrição iniciada ainda")
+                
+                elif creative['media_type'] == 'image':
+                    # Informações de análise
+                    st.subheader("🔍 Análise da Imagem")
+                    
+                    if creative.get('analysis_text'):
+                        # Score de qualidade
+                        if creative.get('analysis_quality_score'):
+                            st.metric("Score de Qualidade", f"{creative['analysis_quality_score']:.2%}")
+                        
+                        # Visualização da análise
+                        tab1, tab2 = st.tabs(["📊 Análise Completa", "🏷️ Palavras-chave"])
+                        
+                        with tab1:
+                            st.markdown(creative['analysis_text'])
+                            
+                            # Extrair seções da análise (se estruturada)
+                            analysis_lines = creative['analysis_text'].split('\n')
+                            sections = {}
+                            current_section = None
+                            
+                            for line in analysis_lines:
+                                if line.strip().startswith('#'):
+                                    current_section = line.strip()
+                                    sections[current_section] = []
+                                elif current_section and line.strip():
+                                    sections[current_section].append(line.strip())
+                            
+                            if sections:
+                                st.write("**Estrutura da Análise:**")
+                                for section, content in sections.items():
+                                    with st.expander(section):
+                                        st.write('\n'.join(content))
+                        
+                        with tab2:
+                            if creative.get('analysis_keywords'):
+                                keywords = creative['analysis_keywords'].split(', ') if isinstance(creative['analysis_keywords'], str) else creative['analysis_keywords']
+                                
+                                # Exibir como tags
+                                st.write("**Palavras-chave identificadas:**")
+                                cols = st.columns(min(5, len(keywords)))
+                                for idx, keyword in enumerate(keywords[:20]):
+                                    with cols[idx % 5]:
+                                        st.markdown(f"`{keyword}`")
+                                
+                                # Gráfico de frequência (se houver múltiplas ocorrências)
+                                if len(keywords) > 5:
+                                    st.write("**Top 10 Palavras-chave:**")
+                                    keyword_df = pd.DataFrame(
+                                        [(kw, 1) for kw in keywords[:10]],
+                                        columns=['Palavra-chave', 'Relevância']
+                                    )
+                                    st.dataframe(keyword_df, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("Nenhuma palavra-chave extraída")
+                        
+                        # Botão para baixar análise
+                        st.download_button(
+                            "💾 Baixar Análise",
+                            data=creative['analysis_text'],
+                            file_name=f"{creative['file_name']}_analysis.md",
+                            mime="text/markdown"
+                        )
+                    else:
+                        st.info("📭 Análise ainda não disponível")
+                
+                st.divider()
+        
+        # Estatísticas gerais
+        st.subheader("📈 Estatísticas Gerais")
+        
+        total_videos = sum(1 for c in creatives if c['media_type'] == 'video')
+        total_images = sum(1 for c in creatives if c['media_type'] == 'image')
+        completed = sum(1 for c in creatives if c['status'] == 'completed')
+        errors = sum(1 for c in creatives if c['status'] == 'error')
+        
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Total de Vídeos", total_videos)
+        with col2:
+            st.metric("Total de Imagens", total_images)
+        with col3:
+            st.metric("Concluídos", completed)
+        with col4:
+            st.metric("Com Erro", errors)
+        
+        # Retry automático para criativos com erro
+        if errors > 0:
+            st.divider()
+            st.subheader("🔄 Reprocessar Criativos com Erro")
+            
+            retry_service = components.get('assemblyai_retry_service')
+            if retry_service:
+                col1, col2 = st.columns([1, 2])
+                with col1:
+                    if st.button("🔄 Reprocessar Todos os Erros", type="primary"):
+                        with st.spinner("Reprocessando criativos com erro..."):
+                            result = retry_service.retry_failed_transcriptions()
+                            
+                            if result.get('success'):
+                                retry_results = result.get('results', {})
+                                st.success(f"✅ Processamento concluído!")
+                                st.info(f"""
+                                - Sucesso: {retry_results.get('success', 0)}
+                                - Falhados: {retry_results.get('failed', 0)}
+                                - Ignorados: {retry_results.get('skipped', 0)}
+                                """)
+                                st.rerun()
+                            else:
+                                st.error(f"❌ Erro: {result.get('error')}")
+                
+                with col2:
+                    st.info("💡 O sistema tentará reprocessar automaticamente criativos que falharam (máximo 3 tentativas)")
+            else:
+                st.warning("⚠️ Serviço de retry não disponível")
+        
+        # Buscar criativo específico
+        st.divider()
+        st.subheader("🔍 Buscar Criativo Específico")
+        
+        creative_id_search = st.text_input(
+            "ID do Criativo",
+            placeholder="Cole o ID do criativo aqui",
+            help="Digite o creative_id para buscar um criativo específico"
+        )
+        
+        if creative_id_search and st.button("🔍 Buscar"):
+            try:
+                creative = db_manager.get_creative(creative_id_search.strip())
+                
+                if creative:
+                    st.success(f"✅ Criativo encontrado: {creative['file_name']}")
+                    
+                    # Mostrar detalhes completos
+                    st.json(creative)
+                    
+                    # Botão para reprocessar se for vídeo com erro
+                    if (creative['media_type'] == 'video' and 
+                        creative.get('status') == 'error' and 
+                        creative.get('transcript_id')):
+                        
+                        retry_service = components.get('assemblyai_retry_service')
+                        if retry_service and st.button("🔄 Reprocessar Este Criativo"):
+                            with st.spinner("Reprocessando..."):
+                                result = retry_service.retry_specific_creative(creative_id_search.strip())
+                                
+                                if result.get('success'):
+                                    st.success(f"✅ {result.get('message')}")
+                                    if result.get('text_length'):
+                                        st.info(f"📝 Transcrição com {result.get('text_length')} caracteres")
+                                    st.rerun()
+                                else:
+                                    st.error(f"❌ {result.get('error')}")
                 else:
-                    error_msg = "Desculpe, não consegui processar sua pergunta no momento."
-                    st.write(error_msg)
-                    st.session_state.chat_history.append({"role": "assistant", "content": error_msg})
+                    st.warning("⚠️ Criativo não encontrado")
+            except Exception as e:
+                st.error(f"❌ Erro ao buscar: {str(e)}")
+    
+    except Exception as e:
+        st.error(f"❌ Erro ao buscar criativos: {str(e)}")
+        if components['settings'].DEBUG:
+            import traceback
+            with st.expander("🔍 Detalhes do Erro"):
+                st.code(traceback.format_exc())
+
+def show_campaign_planner(components: Dict):
+    """Página para aprovar/rejeitar planos de campanha criados pelos agentes"""
+    st.title("📋 Planejador de Campanhas")
+    _render_selected_account_header(components)
+
+    db_manager = components.get('db_manager')
+
+    if not db_manager:
+        st.error("❌ Banco de dados não configurado")
+        return
+
+    username = st.session_state.get('username', None)
+
+    # Inicializar estado do planejador
+    if 'planner_draft' not in st.session_state:
+        st.session_state.planner_draft = {
+            'campaign_name': '',
+            'objective': 'AWARENESS',
+            'budget': {'amount': 100.0, 'currency': 'BRL'},
+            'start_date': None,
+            'end_date': None,
+            'audience': '',
+            'placements': '',
+            'notes': ''
+        }
+
+    if 'planner_chat' not in st.session_state:
+        st.session_state.planner_chat = []
+
+    if 'planner_conversation_id' not in st.session_state:
+        import uuid
+        st.session_state.planner_conversation_id = str(uuid.uuid4())
+
+    pending_plans = db_manager.get_pending_campaign_plans(user_id=username)
+
+    # Layout: form (left) + chat assistant (right)
+    form_col, chat_col = st.columns([2, 1])
+
+    with form_col:
+        st.subheader("✏️ Criar / Editar Plano de Campanha")
+        draft = st.session_state.planner_draft
+
+        draft['campaign_name'] = st.text_input("Nome da Campanha", value=draft.get('campaign_name', ''))
+        draft['objective'] = st.selectbox("Objetivo", options=['AWARENESS', 'TRAFFIC', 'CONVERSIONS', 'LEADS', 'OUTCOME_SALES'], index=0 if draft.get('objective') is None else ['AWARENESS', 'TRAFFIC', 'CONVERSIONS', 'LEADS', 'OUTCOME_SALES'].index(draft.get('objective', 'AWARENESS')))
+        budget_amt = st.number_input("Orçamento Total (R$)", value=float(draft.get('budget', {}).get('amount', 100.0)), min_value=0.0, step=10.0)
+        draft['budget'] = {'amount': float(budget_amt), 'currency': 'BRL'}
+
+        start_date = st.date_input("Data de Início", value=draft.get('start_date') or None)
+        end_date = st.date_input("Data de Término", value=draft.get('end_date') or None)
+        draft['start_date'] = start_date.isoformat() if start_date else None
+        draft['end_date'] = end_date.isoformat() if end_date else None
+
+        draft['audience'] = st.text_area("Briefing / Público alvo (descrição)", value=draft.get('audience', ''), height=120)
+        draft['placements'] = st.text_input("Placements (ex: feeds, stories)", value=draft.get('placements', ''))
+        draft['notes'] = st.text_area("Notas adicionais", value=draft.get('notes', ''), height=80)
+
+        st.divider()
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            if st.button("📤 Finalizar Plano", key="finalize_plan"):
+                # Show final preview
+                st.session_state.planner_final = draft.copy()
+                st.experimental_rerun()
+
+        with col2:
+            if st.button("💾 Salvar Rascunho", key="save_draft"):
+                import uuid
+                plan_id = f"plan_{uuid.uuid4().hex[:8]}"
+                ok = db_manager.save_campaign_plan(plan_id=plan_id, plan_data=draft, user_id=username, status='draft')
+                if ok:
+                    st.success("✅ Rascunho salvo com sucesso!")
+                else:
+                    st.error("❌ Falha ao salvar rascunho")
+
+        with col3:
+            if st.button("🧾 Limpar Campo", key="clear_draft"):
+                st.session_state.planner_draft = {
+                    'campaign_name': '',
+                    'objective': 'AWARENESS',
+                    'budget': {'amount': 100.0, 'currency': 'BRL'},
+                    'start_date': None,
+                    'end_date': None,
+                    'audience': '',
+                    'placements': '',
+                    'notes': ''
+                }
+                st.session_state.planner_chat = []
+                st.success("Formulário limpo")
+
+        # If finalized, show the final preview and actions
+        if st.session_state.get('planner_final'):
+            final = st.session_state.planner_final
+            st.divider()
+            st.subheader("📦 Plano Finalizado")
+            st.write(f"**Nome:** {final.get('campaign_name')}")
+            st.write(f"**Objetivo:** {final.get('objective')}")
+            st.write(f"**Orçamento:** R$ {final.get('budget', {}).get('amount', 0):,.2f}")
+            st.write(f"**Período:** {final.get('start_date')} → {final.get('end_date')}")
+            st.write(f"**Público/Briefing:** {final.get('audience')}" )
+            st.write(f"**Placements:** {final.get('placements')}")
+            st.write(f"**Notas:** {final.get('notes')}")
+
+            act1, act2, act3 = st.columns(3)
+            with act1:
+                if st.button("▶️ Executar Agora", key="execute_now"):
+                    # Call ExecutorAgent directly
+                    try:
+                        from src.agents.nodes.executor_agent import ExecutorAgent
+                        exec_agent = ExecutorAgent(db_manager=db_manager)
+                        result = exec_agent.run({'campaign_plan_json': final})
+                        # Show execution log
+                        msgs = result.get('messages', []) if isinstance(result, dict) else []
+                        if msgs:
+                            st.subheader("🧾 Log de Execução")
+                            for m in msgs:
+                                txt = m.content if hasattr(m, 'content') else str(m)
+                                st.text(txt)
+                        else:
+                            st.info("Executor iniciado — verifique logs para progresso.")
+                    except Exception as e:
+                        st.error(f"Erro ao executar o plano: {e}")
+
+            with act2:
+                if st.button("✏️ Editar Plano", key="edit_plan"):
+                    # Put draft back to edit
+                    st.session_state.planner_draft = final.copy()
+                    st.session_state.pop('planner_final', None)
+                    st.experimental_rerun()
+
+            with act3:
+                if st.button("💾 Salvar Rascunho (Final)", key="save_final_draft"):
+                    import uuid
+                    plan_id = f"plan_{uuid.uuid4().hex[:8]}"
+                    ok = db_manager.save_campaign_plan(plan_id=plan_id, plan_data=final, user_id=username, status='pending')
+                    if ok:
+                        st.success("✅ Plano salvo como pendente para aprovação.")
+                        st.session_state.pop('planner_final', None)
+                    else:
+                        st.error("❌ Falha ao salvar plano")
+
+    with chat_col:
+        st.subheader("🤖 Chat Assistant")
+        # Display chat history
+        for msg in st.session_state.planner_chat:
+            if msg.get('role') == 'user':
+                st.markdown(f"**Você:** {msg.get('text')}")
+            else:
+                st.markdown(f"**Assistente:** {msg.get('text')}")
+
+        user_input = st.text_area("Enviar mensagem ao assistente (use para pedir ajuda na criação da campanha)", value="", key='planner_input')
+        if st.button("Enviar Mensagem ao Assistente", key='send_planner_msg'):
+            if not user_input.strip():
+                st.warning("Digite uma mensagem para o assistente.")
+            else:
+                st.session_state.planner_chat.append({'role': 'user', 'text': user_input})
+                # Call LangGraph chat if available
+                if components.get('langgraph_chat'):
+                    try:
+                        session_info = {
+                            'conversation_id': st.session_state.planner_conversation_id,
+                            'user_id': username,
+                            'username': username,
+                            'campaigns_data': [st.session_state.planner_draft]
+                        }
+                        resp = components['langgraph_chat'].send_message(user_input, session_info=session_info)
+                        st.session_state.planner_chat.append({'role': 'assistant', 'text': resp})
+                        st.experimental_rerun()
+                    except Exception as e:
+                        st.error(f"Erro ao chamar assistente: {e}")
+                else:
+                    st.warning("Assistente de agentes não configurado. Configure OpenAI/LangGraph para usar o chat.")
+
+    st.divider()
+
+    # Exibir planos pendentes (igual ao fluxo anterior)
+    if pending_plans:
+        st.success(f"📋 {len(pending_plans)} plano(s) pendente(s) de aprovação")
+        for plan in pending_plans:
+            with st.expander(f"📝 Plano: {plan.get('plan_data', {}).get('campaign_name', plan['plan_id'])} - Status: {plan['status']}", expanded=True):
+                col1, col2 = st.columns([3, 1])
+                with col1:
+                    st.write(f"**ID do Plano:** {plan['plan_id']}")
+                    st.write(f"**Criado em:** {plan['created_at']}")
+                    if plan.get('user_id'):
+                        st.write(f"**Criado por:** {plan['user_id']}")
+                with col2:
+                    st.write(f"**Status:** {plan['status']}")
+                st.divider()
+                plan_data = plan.get('plan_data', {})
+                if plan_data:
+                    st.subheader("📊 Detalhes do Plano")
+                    col1, col2, col3 = st.columns(3)
+                    with col1:
+                        st.metric("Nome da Campanha", plan_data.get('campaign_name', 'N/A'))
+                    with col2:
+                        st.metric("Objetivo", plan_data.get('objective', 'N/A'))
+                    with col3:
+                        budget = plan_data.get('budget', {})
+                        if isinstance(budget, dict):
+                            st.metric("Orçamento", f"R$ {budget.get('amount', 0):,.2f}")
+                        else:
+                            st.metric("Orçamento", f"R$ {budget:,.2f}" if budget else "N/A")
+                    with st.expander("📄 Ver Plano Completo (JSON)"):
+                        st.json(plan_data)
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        if st.button("✅ Aprovar Plano", key=f"approve_{plan['plan_id']}"):
+                            if db_manager.update_campaign_plan_status(plan['plan_id'], 'approved'):
+                                st.success(f"✅ Plano '{plan['plan_id']}' aprovado com sucesso!")
+                                st.info("💡 O ExecutorAgent executará o plano na próxima interação no Chat Assistant.")
+                                st.experimental_rerun()
+                            else:
+                                st.error("❌ Erro ao aprovar plano")
+                    with c2:
+                        if st.button("❌ Rejeitar Plano", key=f"reject_{plan['plan_id']}"):
+                            if db_manager.update_campaign_plan_status(plan['plan_id'], 'rejected'):
+                                st.warning(f"❌ Plano '{plan['plan_id']}' rejeitado.")
+                                st.experimental_rerun()
+                            else:
+                                st.error("❌ Erro ao rejeitar plano")
+                    with c3:
+                        if st.button("🗑️ Deletar Plano", key=f"delete_{plan['plan_id']}"):
+                            st.info("Funcionalidade de deleção será implementada")
+                with col2:
+                    if st.button("❌ Rejeitar Plano", key=f"reject_{plan['plan_id']}"):
+                        if db_manager.update_campaign_plan_status(plan['plan_id'], 'rejected'):
+                            st.warning(f"❌ Plano '{plan['plan_id']}' rejeitado.")
+                            st.rerun()
+                        else:
+                            st.error("❌ Erro ao rejeitar plano")
+                
+                with col3:
+                    if st.button("🗑️ Deletar Plano", key=f"delete_{plan['plan_id']}"):
+                        # Implementar método de deleção se necessário
+                        st.info("Funcionalidade de deleção será implementada")
+            
+            st.divider()
+    
+    # Seção para ver planos aprovados/executados
+    st.subheader("📜 Histórico de Planos")
+    
+    tab1, tab2, tab3 = st.tabs(["Aprovados", "Rejeitados", "Executados"])
+    
+    # Nota: Para implementar completamente, seria necessário adicionar métodos
+    # get_campaign_plans_by_status() no db_manager, mas por enquanto
+    # focamos nos planos pendentes que são os mais importantes
 
 def show_settings(components: Dict):
     """Página de configurações"""
     st.title("⚙️ Configurações")
+    _render_selected_account_header(components)
     
-    tab1, tab2, tab3, tab4 = st.tabs(["API Meta", "Webhook", "Banco de Dados", "MinIO Storage"])
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["API Meta", "Webhook", "Banco de Dados", "MinIO Storage", "Agentes IA", "AssemblyAI"])
     
     with tab1:
         st.subheader("🔑 Configurações da API Meta")
@@ -614,6 +1624,41 @@ def show_settings(components: Dict):
                 st.success("✅ Conexão com Meta API estabelecida!")
             else:
                 st.error("❌ Erro na conexão com Meta API")
+
+        # Botão para salvar conta selecionada como padrão
+        st.divider()
+        st.caption("Salvar a conta selecionada como padrão no arquivo .env")
+        if st.button("💾 Salvar Conta Selecionada como Padrão"):
+            sel = st.session_state.get('selected_ad_account')
+            if not sel or not isinstance(sel, dict) or not sel.get('id'):
+                st.warning("Nenhuma conta selecionada para salvar.")
+            else:
+                aid = sel.get('id')
+                # Garantir que aid seja string e não None
+                ok = False
+                normalized = ""
+                if aid is None:
+                    st.warning("ID da conta inválido.")
+                else:
+                    if not isinstance(aid, str):
+                        aid = str(aid)
+
+                    # Normalizar
+                    normalized = aid.replace('act_', '') if aid.startswith('act_') else aid
+                    if not normalized:
+                        st.warning("ID da conta inválido após normalização.")
+                    else:
+                        ok = _write_env_var('META_SELECTED_ACCOUNT_ID', normalized)
+                if ok:
+                    # Atualizar runtime
+                    try:
+                        components['settings'].META_SELECTED_ACCOUNT_ID = normalized
+                        components['meta_api'].selected_account_id = normalized
+                    except Exception:
+                        pass
+                    st.success("✅ Conta salva em .env. Reinicie a aplicação para garantir que todas as instâncias usem a nova configuração.")
+                else:
+                    st.error("❌ Falha ao salvar em .env. Verifique permissões de arquivo.")
     
     with tab2:
         st.subheader("🔗 Configurações do Webhook")
@@ -691,6 +1736,321 @@ def show_settings(components: Dict):
             - MINIO_BUCKET_NAME (opcional)
             - MINIO_REGION (opcional)
             """)
+    
+    with tab5:
+        st.subheader("🤖 Configurações dos Agentes IA (LangGraph)")
+        
+        langgraph_chat = components.get('langgraph_chat')
+        settings = components['settings']
+        
+        # Status da configuração OpenAI
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if settings.OPENAI_API_KEY:
+                st.success("✅ OpenAI API Key configurada")
+                # Mostrar apenas últimos 4 caracteres para segurança
+                key_preview = settings.OPENAI_API_KEY[-4:] if len(settings.OPENAI_API_KEY) > 4 else "****"
+                st.caption(f"Chave termina em: ...{key_preview}")
+            else:
+                st.error("❌ OpenAI API Key não configurada")
+                st.info("Configure OPENAI_API_KEY no arquivo .env para usar agentes IA")
+        
+        with col2:
+            if settings.LANGSMITH_API_KEY:
+                st.success("✅ LangSmith configurado")
+                st.caption(f"Projeto: {settings.LANGSMITH_PROJECT}")
+            else:
+                st.info("ℹ️ LangSmith não configurado (opcional)")
+                st.caption("Configure para tracing e monitoramento")
+        
+        st.divider()
+        
+        # Status dos agentes
+        if langgraph_chat:
+            st.success("✅ Sistema de Agentes IA inicializado")
+            
+            # Testar conexão
+            if st.button("🔍 Testar Conexão com Agentes"):
+                with st.spinner("Testando..."):
+                    if langgraph_chat.test_connection():
+                        st.success("✅ Agentes funcionando corretamente!")
+                    else:
+                        st.error("❌ Erro ao testar agentes")
+            
+            # Informações sobre os agentes
+            st.subheader("📊 Agentes Disponíveis")
+            
+            agents_info = [
+                {"Nome": "MessageClassifierAgent", "Função": "Classifica mensagens e roteia para o agente apropriado"},
+                {"Nome": "CustomerServiceAgent", "Função": "Coleta briefing e informações do usuário"},
+                {"Nome": "PlannerAgent", "Função": "Cria planos estruturados de campanhas"},
+                {"Nome": "ExecutorAgent", "Função": "Executa planos aprovados via API Meta"},
+                {"Nome": "InsightsAgent", "Função": "Analisa campanhas existentes e gera insights"},
+                {"Nome": "SocialMediaAgent", "Função": "Analisa dados de redes sociais"}
+            ]
+            
+            st.dataframe(
+                pd.DataFrame(agents_info),
+                use_container_width=True,
+                hide_index=True
+            )
+            
+            # Estatísticas do chat
+            if components.get('db_manager'):
+                st.subheader("📈 Estatísticas do Chat")
+                
+                # Contar mensagens (exemplo - pode ser expandido)
+                st.info("💡 Histórico de conversas está sendo salvo no banco de dados")
+        else:
+            st.warning("⚠️ Agentes IA não inicializados")
+            st.info("""
+            Para ativar os agentes IA, configure:
+            1. **OPENAI_API_KEY** no arquivo `.env`
+            2. (Opcional) **LANGSMITH_API_KEY** para tracing
+            3. (Opcional) **META_SELECTED_ACCOUNT_ID** para usar conta específica
+            
+            Após configurar, reinicie a aplicação.
+            """)
+        
+        st.divider()
+        
+        # Informações sobre o grafo de agentes
+        st.subheader("🕸️ Fluxo dos Agentes")
+        st.info("""
+        **Fluxo Principal:**
+        1. **MessageClassifierAgent** → Classifica a mensagem do usuário
+        2. **CustomerServiceAgent** → Coleta briefing (se necessário)
+        3. **PlannerAgent** → Cria plano de campanha estruturado
+        4. **ExecutorAgent** → Executa plano aprovado
+        
+        **Fluxos Alternativos:**
+        - Perguntas de análise → **InsightsAgent**
+        - Dados de redes sociais → **SocialMediaAgent**
+        """)
+    
+    with tab6:
+        st.subheader("🎬 Configurações do AssemblyAI")
+        
+        assemblyai_service = components.get('assemblyai_service')
+        settings = components['settings']
+        
+        # Status da configuração
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if settings.ASSEMBLYAI_API_KEY:
+                st.success("✅ AssemblyAI API Key configurada")
+                # Mostrar apenas últimos 4 caracteres para segurança
+                key_preview = settings.ASSEMBLYAI_API_KEY[-4:] if len(settings.ASSEMBLYAI_API_KEY) > 4 else "****"
+                st.caption(f"Chave termina em: ...{key_preview}")
+            else:
+                st.error("❌ AssemblyAI API Key não configurada")
+                st.info("Configure ASSEMBLYAI_API_KEY no arquivo .env para transcrição de vídeos")
+        
+        with col2:
+            if settings.ASSEMBLYAI_WEBHOOK_URL:
+                st.success("✅ Webhook URL configurada")
+                st.caption(f"URL: {settings.ASSEMBLYAI_WEBHOOK_URL}")
+            else:
+                st.warning("⚠️ Webhook URL não configurada")
+                st.info("Configure ASSEMBLYAI_WEBHOOK_URL para receber notificações de transcrição")
+        
+        st.divider()
+        
+        # Testar conexão
+        if assemblyai_service:
+            st.success("✅ Serviço AssemblyAI inicializado")
+            
+            if st.button("🔍 Testar Conexão AssemblyAI"):
+                with st.spinner("Testando conexão..."):
+                    if assemblyai_service.test_connection():
+                        st.success("✅ Conexão com AssemblyAI estabelecida!")
+                    else:
+                        st.error("❌ Erro na conexão com AssemblyAI")
+        else:
+            st.warning("⚠️ AssemblyAI não inicializado")
+            st.info("""
+            Para ativar a transcrição de vídeos, configure:
+            1. **ASSEMBLYAI_API_KEY** no arquivo `.env`
+            2. (Opcional) **ASSEMBLYAI_WEBHOOK_URL** para receber notificações
+            
+            Após configurar, reinicie a aplicação.
+            """)
+        
+        st.divider()
+        
+        # Informações sobre webhook
+        st.subheader("📡 Configuração de Webhook")
+        st.info("""
+        **Como configurar o webhook:**
+        
+        1. Configure a URL do webhook no AssemblyAI ao submeter transcrições
+        2. O webhook será chamado quando a transcrição estiver concluída
+        3. Os dados serão automaticamente salvos no banco de dados
+        
+        **Formato da URL do webhook:**
+        ```
+        https://seu-dominio.com/webhook/assemblyai
+        ```
+        
+        **Nota:** Para desenvolvimento local, você pode usar ferramentas como:
+        - [ngrok](https://ngrok.com/) para expor seu servidor local
+        - [webhook.site](https://webhook.site) para testes
+        """)
+        
+        # Estatísticas de transcrições
+        if components.get('db_manager'):
+            st.subheader("📊 Estatísticas de Transcrições")
+            
+            try:
+                # Buscar criativos de vídeo
+                video_creatives = components['db_manager'].list_creatives(
+                    media_type='video',
+                    limit=10
+                )
+                
+                if video_creatives:
+                    completed = sum(1 for c in video_creatives if c.get('status') == 'completed')
+                    processing = sum(1 for c in video_creatives if c.get('status') == 'processing')
+                    pending = sum(1 for c in video_creatives if c.get('status') == 'pending')
+                    errors = sum(1 for c in video_creatives if c.get('status') == 'error')
+                    
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("Concluídas", completed)
+                    with col2:
+                        st.metric("Processando", processing)
+                    with col3:
+                        st.metric("Pendentes", pending)
+                    with col4:
+                        st.metric("Erros", errors)
+                else:
+                    st.info("📭 Nenhum vídeo processado ainda")
+            except Exception as e:
+                st.warning(f"Erro ao buscar estatísticas: {e}")
+        
+        st.divider()
+        
+        # Processar webhook manualmente (para testes)
+        st.subheader("🧪 Processar Webhook Manualmente")
+        st.info("Use esta função para processar um webhook recebido da AssemblyAI manualmente")
+        
+        webhook_json = st.text_area(
+            "JSON do Webhook",
+            placeholder='{"transcript_id": "...", "status": "completed", "text": "...", ...}',
+            height=200,
+            help="Cole o JSON recebido do webhook da AssemblyAI"
+        )
+        
+        if st.button("📥 Processar Webhook"):
+            if not webhook_json:
+                st.warning("Por favor, cole o JSON do webhook")
+            else:
+                webhook_handler = components.get('assemblyai_webhook_handler')
+                if webhook_handler:
+                    try:
+                        import json
+                        webhook_data = json.loads(webhook_json)
+                        
+                        with st.spinner("Processando webhook..."):
+                            result = webhook_handler.process_webhook(webhook_data)
+                        
+                        if result.get('success'):
+                            st.success("✅ Webhook processado com sucesso!")
+                            
+                            col1, col2 = st.columns(2)
+                            with col1:
+                                st.metric("Creative ID", result.get('creative_id', 'N/A'))
+                            with col2:
+                                st.metric("Transcript ID", result.get('transcript_id', 'N/A'))
+                            
+                            if result.get('status') == 'completed':
+                                st.info(f"📝 Transcrição concluída ({result.get('text_length', 0)} caracteres)")
+                                if result.get('confidence'):
+                                    st.metric("Confiança", f"{result.get('confidence', 0):.2%}")
+                        else:
+                            st.error(f"❌ Erro: {result.get('error')}")
+                    
+                    except json.JSONDecodeError:
+                        st.error("❌ JSON inválido. Verifique o formato.")
+                    except Exception as e:
+                        st.error(f"❌ Erro ao processar: {str(e)}")
+                else:
+                    st.warning("⚠️ Webhook Handler não disponível")
+        
+        # Instruções para configurar webhook
+        st.divider()
+        st.subheader("📋 Instruções de Configuração")
+        
+        with st.expander("🔧 Como configurar o webhook"):
+            st.markdown("""
+            **Opção 1: Usar servidor webhook separado (Recomendado)**
+            
+            1. Execute o servidor webhook:
+               ```bash
+               python webhook_server.py
+               ```
+            
+            2. Use ngrok para expor localmente:
+               ```bash
+               ngrok http 8000
+               ```
+            
+            3. Configure a URL no `.env`:
+               ```
+               ASSEMBLYAI_WEBHOOK_URL=https://seu-dominio.ngrok.io/webhook/assemblyai
+               ```
+            
+            **Opção 2: Usar webhook.site para testes**
+            
+            1. Acesse https://webhook.site
+            2. Copie a URL única gerada
+            3. Configure no `.env`:
+               ```
+               ASSEMBLYAI_WEBHOOK_URL=https://webhook.site/seu-id-unico
+               ```
+            
+            **Nota:** O webhook será automaticamente chamado quando a transcrição estiver pronta.
+            """)
 
 if __name__ == "__main__":
     main()
+ 
+def _write_env_var(key: str, value: str) -> bool:
+    """Atualiza ou adiciona uma variável no arquivo `.env` na raiz do projeto.
+
+    Retorna True se escrito com sucesso.
+    """
+    try:
+        env_path = Path(__file__).parent / '.env'
+        lines = []
+        if env_path.exists():
+            with env_path.open('r', encoding='utf-8') as f:
+                lines = f.read().splitlines()
+
+        key_upper = key
+        found = False
+        new_lines = []
+        for line in lines:
+            if line.strip().startswith(f"{key_upper}="):
+                new_lines.append(f"{key_upper}={value}")
+                found = True
+            else:
+                new_lines.append(line)
+
+        if not found:
+            new_lines.append(f"{key_upper}={value}")
+
+        with env_path.open('w', encoding='utf-8') as f:
+            f.write('\n'.join(new_lines) + '\n')
+
+        return True
+    except Exception as e:
+        try:
+            # Tentativa simples de escrita direta
+            with open('.env', 'a', encoding='utf-8') as f:
+                f.write(f"\n{key}={value}\n")
+            return True
+        except Exception:
+            return False

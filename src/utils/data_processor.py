@@ -146,6 +146,19 @@ class DataProcessor:
         except Exception as e:
             self.logger.error(f"Erro no cálculo de insights de audiência: {e}")
             return {}
+
+    def resample_time_series(self, time_series_data: List[Dict[str, Any]], period: str = 'day') -> List[Dict[str, Any]]:
+        """Wrapper que delega para `src.utils.ts_aggregator.resample_time_series`.
+
+        Mantém compatibilidade com quem usa `DataProcessor` enquanto a
+        implementação permanece isolada para testes e reutilização.
+        """
+        try:
+            from src.utils.ts_aggregator import resample_time_series as _resample
+            return _resample(time_series_data, period=period)
+        except Exception as e:
+            self.logger.error(f"Erro ao reamostrar série temporal: {e}")
+            return []
     
     def generate_recommendations(self, campaign_data: Dict[str, Any]) -> List[str]:
         """Gera recomendações baseadas nos dados da campanha"""

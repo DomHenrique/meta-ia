@@ -32,6 +32,20 @@ pydantic>=2.0.0
 minio>=7.2.0
 boto3>=1.28.0
 
+# LangChain e LangGraph para Agentes
+langchain>=0.1.0
+langchain-openai>=0.0.5
+langchain-core>=0.1.0
+langgraph>=0.0.20
+langsmith>=0.0.60
+
+# AssemblyAI para transcrição de vídeos
+assemblyai>=0.28.0
+
+# FastAPI para servidor de webhook
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+
 # Logging e monitoramento
 loguru>=0.7.0
 

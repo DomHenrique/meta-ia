@@ -14,8 +14,9 @@ import json
 class MetaAdsAPI:
     """Cliente para interagir com a API do Meta Ads"""
     
-    def __init__(self, access_token: str):
+    def __init__(self, access_token: str, selected_account_id: Optional[str] = None):
         self.access_token = access_token
+        self.selected_account_id = selected_account_id
         self.base_url = "https://graph.facebook.com/v23.0"
         self.setup_logging()
     
@@ -79,7 +80,13 @@ class MetaAdsAPI:
         return []
     
     def get_ad_account_id(self) -> Optional[str]:
-        """Busca o ID da primeira conta de anúncios disponível"""
+        """Busca o ID da conta de anúncios (usa selected_account_id se configurado)"""
+        # Se um account ID foi especificado, usar diretamente
+        if self.selected_account_id:
+            account_id = self.selected_account_id.replace('act_', '') if self.selected_account_id.startswith('act_') else self.selected_account_id
+            return account_id
+        
+        # Caso contrário, buscar a primeira conta disponível
         try:
             accounts = self.get_ad_accounts()
             if accounts and len(accounts) > 0:
