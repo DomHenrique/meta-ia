@@ -47,24 +47,24 @@ class DataProcessor:
             return pd.DataFrame()
     
     def _calculate_additional_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Calcula métricas adicionais baseadas em dados reais"""
+        """Calcula métricas adicionais"""
         try:
-            # Frequency (calculado a partir de impressões e alcance reais)
+            # ROAS (Return on Ad Spend) - simulado
+            if 'spend' in df.columns:
+                df['estimated_revenue'] = df['spend'] * np.random.uniform(1.5, 4.0, len(df))
+                df['roas'] = df['estimated_revenue'] / df['spend'].replace(0, 1)
+            
+            # Frequency (simulado)
             if 'impressions' in df.columns and 'reach' in df.columns:
                 df['frequency'] = df['impressions'] / df['reach'].replace(0, 1)
             
-            # Cost per thousand impressions (já deve vir da API, mas recalcula se necessário)
+            # Cost per thousand impressions
             if 'spend' in df.columns and 'impressions' in df.columns:
-                if 'cpm' not in df.columns or df['cpm'].isna().any():
-                    df['cpm'] = (df['spend'] / df['impressions'].replace(0, 1)) * 1000
+                df['cpm'] = (df['spend'] / df['impressions'].replace(0, 1)) * 1000
             
-            # Engagement rate (baseado em cliques reais)
+            # Engagement rate (simulado)
             if 'clicks' in df.columns and 'impressions' in df.columns:
-                df['engagement_rate'] = df['clicks'] / df['impressions'].replace(0, 1)
-            
-            # Nota: ROAS e revenue estimados foram removidos pois não são dados reais da API
-            # Se necessário, devem ser buscados da API Meta Ads com campos específicos como 'actions',
-            # 'action_values', etc., que requerem configuração adicional de eventos de conversão
+                df['engagement_rate'] = (df['clicks'] * np.random.uniform(1.2, 2.5, len(df))) / df['impressions'].replace(0, 1)
             
             return df
         
@@ -146,19 +146,6 @@ class DataProcessor:
         except Exception as e:
             self.logger.error(f"Erro no cálculo de insights de audiência: {e}")
             return {}
-
-    def resample_time_series(self, time_series_data: List[Dict[str, Any]], period: str = 'day') -> List[Dict[str, Any]]:
-        """Wrapper que delega para `src.utils.ts_aggregator.resample_time_series`.
-
-        Mantém compatibilidade com quem usa `DataProcessor` enquanto a
-        implementação permanece isolada para testes e reutilização.
-        """
-        try:
-            from src.utils.ts_aggregator import resample_time_series as _resample
-            return _resample(time_series_data, period=period)
-        except Exception as e:
-            self.logger.error(f"Erro ao reamostrar série temporal: {e}")
-            return []
     
     def generate_recommendations(self, campaign_data: Dict[str, Any]) -> List[str]:
         """Gera recomendações baseadas nos dados da campanha"""

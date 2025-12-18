@@ -19,6 +19,10 @@ SQLAlchemy>=2.0.0
 # APIs e requisições
 requests>=2.31.0
 httpx>=0.24.0
+facebook-business>=18.0.0
+
+# AssemblyAI para transcrição de vídeos
+assemblyai>=0.28.0
 
 # Autenticação
 PyJWT>=2.8.0
@@ -28,26 +32,17 @@ bcrypt>=4.0.0
 python-dotenv>=1.0.0
 pydantic>=2.0.0
 
-# Armazenamento S3/MinIO
-minio>=7.2.0
-boto3>=1.28.0
-
-# LangChain e LangGraph para Agentes
-langchain>=0.1.0
-langchain-openai>=0.0.5
-langchain-core>=0.1.0
-langgraph>=0.0.20
-langsmith>=0.0.60
-
-# AssemblyAI para transcrição de vídeos
-assemblyai>=0.28.0
-
-# FastAPI para servidor de webhook
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
+# Email
+secure-smtplib>=0.1.1
 
 # Logging e monitoramento
 loguru>=0.7.0
+
+# LangGraph e agentes
+langgraph>=0.6.5
+langchain>=0.3.27
+langchain-openai>=0.3.30
+langchain-community>=0.3.27
 
 # Desenvolvimento e testes
 pytest>=7.4.0

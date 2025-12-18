@@ -1,5 +1,5 @@
 """
-Planner Agent - Creates complete, structured, and actionable campaign plans with approval flow.
+Planner Agent - Creates complete, structured, and actionable campaign plans.
 """
 
 import json
@@ -12,18 +12,15 @@ from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers.json import JsonOutputParser
 from src.agents.states.state import AgentState
-from src.agents.states.state_helpers import ValidationHelper
 from src.config.settings import Settings
+# Importando as ferramentas de forma centralizada e robusta
 from src.agents.tools.audience_tools import audience_data_tool
-
 
 class PlannerAgent:
     """
-    Agente especializado em criar planos de campanha estruturados com fluxo de aprovação.
-    - Usa o briefing coletado pelo CustomerServiceAgent
-    - Gera plano estruturado em JSON
-    - Aguarda aprovação do usuário antes de passar para execução
-    - Permite refinamentos baseado em feedback
+    Agente especializado em criar planos de campanha estruturados, prontos para execução.
+    Ele extrai os requisitos do usuário, consulta as ferramentas de audiência e gera
+    um plano de ação em formato JSON, que é então passado para o ExecutorAgent.
     """
     
     def __init__(self, db_manager=None):
@@ -31,437 +28,185 @@ class PlannerAgent:
         self.settings = Settings()
         self.db_manager = db_manager
         
-        # Inicializar modelo LLM
+        # Inicializar modelo LLM se OpenAI estiver configurada
         self.llm = None
         if self.settings.OPENAI_API_KEY:
             self.llm = ChatOpenAI(
-                model="gpt-4o",
+                model="gpt-4o",  # Usar um modelo mais robusto para garantir a saída JSON
                 temperature=0.4,
-                model_kwargs={"response_format": {"type": "json_object"}}
+                model_kwargs={"response_format": {"type": "json_object"}} # Forçar a saída JSON
             )
 
     def run(self, state: AgentState) -> Dict[str, Any]:
-        """
-        Processa o plano de campanha:
-        1. Cria plano inicial baseado no briefing
-        2. Apresenta para aprovação
-        3. Processa feedback e refina se necessário
-        """
+        """Cria um plano de campanha estruturado e o prepara para execução."""
+        messages = state.get("messages", [])
         
-        # Inicializar/incrementar contador
-        plan_iterations = state.get("plan_iterations", 0)
-        state["plan_iterations"] = plan_iterations + 1
-        
-        # Verificar se é primeira execução ou refinamento
-        awaiting_approval = state.get("awaiting_plan_approval", False)
-        
-        if awaiting_approval:
-            # Processar resposta de aprovação
-            return self._process_approval_response(state)
-        else:
-            # Criar novo plano
-            return self._create_new_plan(state)
-    
-    def _create_new_plan(self, state: AgentState) -> Dict[str, Any]:
-        """Cria um novo plano baseado no briefing"""
-        
-        # Obter briefing data
-        briefing_data = state.get("briefing_data", {})
-        
-        # === NOVA FUNCIONALIDADE: Validar briefing antes de criar plano ===
-        briefing_validation = self._validate_briefing(briefing_data)
-        state["validation_status"] = briefing_validation
-        
-        if not briefing_validation["can_proceed"]:
-            warnings_text = "\n".join(f"- {w}" for w in briefing_validation.get("warnings", []))
+        # 1. Extrair detalhes da solicitação do usuário
+        user_request = self._get_last_human_message(messages)
+        if not user_request:
             return {
-                "messages": [
-                    AIMessage(
-                        content=f"⚠️ **Briefing incompleto:**\n\n"
-                               f"{warnings_text}\n\n"
-                               f"Por favor, forneça mais informações para criar um plano completo."
-                    )
-                ],
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Aguarda mais informações do usuário
+                "messages": [AIMessage(content="Não consegui entender sua solicitação. Poderia detalhar o que você precisa para a campanha?")],
+                "next_agent": END  # Termina se não houver instrução
             }
         
-        if not briefing_data:
-            return {
-                "messages": [
-                    AIMessage(
-                        content="❌ Não encontrei informações do briefing. "
-                               "Por favor, forneça os detalhes da campanha primeiro."
-                    )
-                ],
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Aguarda mais informações do usuário
-            }
-        
-        # Buscar audiências disponíveis
+        campaign_details = self._extract_campaign_details(user_request)
+
+        # 2. Utilizar a ferramenta para buscar audiências disponíveis
         try:
             available_audiences = audience_data_tool.get_all_audiences()
         except Exception as e:
+            # Lidar com falhas na ferramenta de audiência
             return {
-                "messages": [
-                    AIMessage(
-                        content=f"⚠️ Erro ao buscar audiências disponíveis: {e}\n\n"
-                               "Vou criar um plano básico sem segmentação específica."
-                    )
-                ],
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Aguarda mais informações do usuário (ou confirmação para prosseguir)
+                "messages": [AIMessage(content=f"Ocorreu um erro ao buscar as audiências disponíveis: {e}. Não consigo prosseguir com o planejamento.")],
+                "next_agent": END
             }
-        
-        # Verificar se há feedback para refinamento
-        refinement_feedback = state.get("plan_refinement_feedback")
-        previous_plan = state.get("campaign_plan_json")
-        
-        # Criar/refinar plano estruturado
-        structured_plan = self._generate_campaign_plan(
-            briefing_data,
-            available_audiences,
-            refinement_feedback,
-            previous_plan
-        )
-        
+
+        # 3. Criar o plano de campanha estruturado (JSON)
+        structured_plan = self._create_structured_campaign_plan(campaign_details, available_audiences)
+
         if not structured_plan:
             return {
-                "messages": [
-                    AIMessage(
-                        content="❌ Não consegui gerar um plano de campanha. "
-                               "Poderia fornecer mais detalhes?"
-                    )
-                ],
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Aguarda mais informações do usuário
+                "messages": [AIMessage(content="Desculpe, não consegui gerar um plano de campanha com os detalhes fornecidos. Poderia tentar reformular seu pedido?")],
+                "next_agent": END
             }
-        
-        # Adicionar ID único ao plano
+            
         plan_id = str(uuid.uuid4())
         structured_plan['plan_id'] = plan_id
+
+        # 4. Formatar um resumo do plano para o usuário
+        user_facing_summary = self._format_plan_for_user(structured_plan)
         
-        # Salvar no banco de dados
+        # 5. Salvar o plano no banco de dados (opcional, mas recomendado)
         user_id = state.get("session_info", {}).get("user_id")
         if self.db_manager and user_id:
             try:
                 self.db_manager.save_campaign_plan(plan_id, user_id, structured_plan)
             except Exception as e:
-                print(f"⚠️ Erro ao salvar plano no banco: {e}")
-        
-        # Formatar apresentação para o usuário
-        user_message = self._format_plan_for_approval(structured_plan)
-        
+                print(f"Erro ao salvar plano no banco de dados: {e}")
+
+        # 6. Preparar o estado para o próximo agente (Executor)
         return {
-            "messages": [AIMessage(content=user_message)],
-            "campaign_plan_json": structured_plan,
-            "awaiting_plan_approval": True,
-            "plan_approved": False,
-            "plan_iterations": state["plan_iterations"],
-            "next_agent": "__end__" # Aguarda aprovação/rejeição do usuário
-        }
-    
-    def _process_approval_response(self, state: AgentState) -> Dict[str, Any]:
-        """Processa a resposta de aprovação do usuário"""
-        
-        messages = state.get("messages", [])
-        last_message = self._get_last_human_message(messages)
-        
-        if not last_message:
-            return {
-                "messages": [
-                    AIMessage(
-                        content="⏳ Aguardando sua resposta sobre o plano apresentado."
-                    )
-                ],
-                "awaiting_plan_approval": True,
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Continua aguardando resposta do usuário
-            }
-        
-        # Analisar resposta
-        user_response = last_message.lower().strip()
-        
-        # Palavras-chave de aprovação
-        approval_keywords = ["aprovar", "aprovado", "ok", "sim", "confirmar", "prosseguir", "executar"]
-        rejection_keywords = ["não", "nao", "rejeitar", "mudar", "alterar", "modificar", "refazer"]
-        
-        is_approved = any(keyword in user_response for keyword in approval_keywords)
-        is_rejected = any(keyword in user_response for keyword in rejection_keywords)
-        
-        if is_approved and not is_rejected:
-            # Plano aprovado - vai para executor
-            return {
-                "messages": [
-                    AIMessage(
-                        content="✅ **Plano aprovado!**\n\n"
-                               "Iniciando a execução da campanha. "
-                               "Você receberá atualizações em tempo real..."
-                    )
-                ],
-                "plan_approved": True,
-                "awaiting_plan_approval": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "executor" # Passa para o ExecutorAgent
-            }
-        
-        elif is_rejected:
-            # Plano rejeitado - solicitar feedback
-            # Extrair feedback do usuário
-            feedback = self._extract_feedback(last_message)
-            
-            return {
-                "messages": [
-                    AIMessage(
-                        content="📝 Entendi que deseja ajustes no plano.\n\n"
-                               "Vou refinar a estratégia baseado no seu feedback. "
-                               "Aguarde um momento..."
-                    )
-                ],
-                "plan_approved": False,
-                "awaiting_plan_approval": False,
-                "plan_refinement_feedback": feedback,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Aguarda o feedback do usuário para re-entrar no planner
-            }
-        
-        else:
-            # Resposta ambígua - solicitar clarificação
-            return {
-                "messages": [
-                    AIMessage(
-                        content="🤔 Não entendi sua resposta.\n\n"
-                               "Por favor, responda:\n"
-                               "• **'Aprovar'** ou **'OK'** para executar o plano\n"
-                               "• **'Modificar'** seguido do que deseja alterar para ajustar o plano\n"
-                               "• **'Cancelar'** para desistir"
-                    )
-                ],
-                "awaiting_plan_approval": True,
-                "plan_approved": False,
-                "plan_iterations": state["plan_iterations"],
-                "next_agent": "__end__" # Continua aguardando resposta clara do usuário
-            }
-    
-    def _generate_campaign_plan(
-        self,
-        briefing_data: Dict[str, Any],
-        available_audiences: Dict[str, List],
-        refinement_feedback: Optional[str] = None,
-        previous_plan: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
-        """Gera plano de campanha estruturado usando LLM"""
-        
-        if not self.llm:
-            return self._create_fallback_plan(briefing_data)
-        
-        # Construir contexto para o LLM
-        context_parts = [
-            f"**Briefing da Campanha:**\n{json.dumps(briefing_data, indent=2, ensure_ascii=False)}",
-            f"\n**Audiências Disponíveis:**\n{json.dumps(available_audiences, indent=2, ensure_ascii=False)}"
-        ]
-        
-        if refinement_feedback and previous_plan:
-            context_parts.append(
-                f"\n**Plano Anterior:**\n{json.dumps(previous_plan, indent=2, ensure_ascii=False)}"
-            )
-            context_parts.append(
-                f"\n**Feedback do Cliente:**\n{refinement_feedback}"
-            )
-            instruction = "Refine o plano anterior considerando o feedback do cliente."
-        else:
-            instruction = "Crie um plano de campanha completo e acionável."
-        
-        context = "\n".join(context_parts)
-        
-        prompt = ChatPromptTemplate.from_template(
-            """
-            Você é um Estrategista de Mídia Paga especialista em Meta Ads.
-
-            {instruction}
-
-            **Contexto:**
-            {context}
-
-            **Estrutura JSON de Saída OBRIGATÓRIA:**
-            {{
-              "campaign_name": "Nome descritivo da campanha",
-              "objective": "Objetivo da API Meta [OUTCOME_SALES, OUTCOME_LEADS, OUTCOME_ENGAGEMENT, OUTCOME_AWARENESS, OUTCOME_TRAFFIC]",
-              "budget": {{
-                "total": "Valor numérico",
-                "type": "LIFETIME",
-                "currency": "BRL"
-              }},
-              "duration": {{
-                "start_date": "YYYY-MM-DD",
-                "end_date": "YYYY-MM-DD"
-              }},
-              "ad_sets": [
-                {{
-                  "name": "Nome do Conjunto de Anúncios",
-                  "targeting": {{
-                    "type": "INTERESTS ou REMARKETING",
-                    "audience_ids": ["ID1", "ID2"],
-                    "age_range": {{"min": 18, "max": 65}},
-                    "genders": ["ALL"],
-                    "locations": ["Brasil"]
-                  }},
-                  "budget_allocation_percentage": 60,
-                  "placement": ["facebook", "instagram"]
-                }}
-              ],
-              "creatives_suggestion": "Sugestão de criativos (2-3 linhas)",
-              "kpis": {{
-                "primary": "CPA, ROAS, CTR, etc",
-                "target_value": "Valor esperado"
-              }},
-              "strategy_notes": "Observações estratégicas importantes"
-            }}
-
-            Retorne APENAS o JSON válido, sem texto adicional.
-            """
-        )
-        
-        chain = prompt | self.llm | JsonOutputParser()
-        
-        try:
-            plan = chain.invoke({
-                "instruction": instruction,
-                "context": context
-            })
-            return plan
-        except Exception as e:
-            print(f"❌ Erro ao gerar plano com LLM: {e}")
-            return self._create_fallback_plan(briefing_data)
-    
-    def _create_fallback_plan(self, briefing_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Cria plano básico caso o LLM falhe"""
-        return {
-            "campaign_name": f"Campanha - {briefing_data.get('objetivo', 'Marketing')}",
-            "objective": "OUTCOME_SALES",
-            "budget": {
-                "total": briefing_data.get('orcamento', '1000'),
-                "type": "LIFETIME",
-                "currency": "BRL"
-            },
-            "ad_sets": [
-                {
-                    "name": "Conjunto Principal",
-                    "targeting": {
-                        "type": "INTERESTS",
-                        "audience_ids": []
-                    },
-                    "budget_allocation_percentage": 100
-                }
+            "messages": [
+                AIMessage(content=user_facing_summary)
             ],
-            "creatives_suggestion": "Criativos baseados no objetivo da campanha"
+            "campaign_plan_json": structured_plan,  # O plano estruturado para o Executor
+            "next_agent": "executor_agent"  # Handoff para o ExecutorAgent
         }
-    
-    def _format_plan_for_approval(self, plan: Dict[str, Any]) -> str:
-        """Formata o plano para apresentação ao usuário"""
-        
-        budget = plan.get('budget', {})
-        duration = plan.get('duration', {})
-        kpis = plan.get('kpis', {})
-        
-        lines = [
-            "# 🎯 Plano de Campanha Criado",
-            "",
-            f"**ID:** `{plan.get('plan_id', 'N/A')}`",
-            "",
-            "## 📊 Visão Geral",
-            f"• **Nome:** {plan.get('campaign_name', 'N/A')}",
-            f"• **Objetivo:** {plan.get('objective', 'N/A').replace('OUTCOME_', '').title()}",
-            f"• **Orçamento:** R$ {budget.get('total', '0')} ({budget.get('type', 'LIFETIME')})",
-            f"• **Período:** {duration.get('start_date', 'A definir')} até {duration.get('end_date', 'A definir')}",
-            "",
-            "## 🎯 Conjuntos de Anúncios"
-        ]
-        
-        ad_sets = plan.get('ad_sets', [])
-        for i, ad_set in enumerate(ad_sets, 1):
-            targeting = ad_set.get('targeting', {})
-            lines.extend([
-                f"\n**{i}. {ad_set.get('name', 'N/A')}**",
-                f"   • Orçamento: {ad_set.get('budget_allocation_percentage', 0)}%",
-                f"   • Público: {targeting.get('type', 'N/A')}",
-                f"   • Audiências: {len(targeting.get('audience_ids', []))} selecionadas",
-                f"   • Canais: {', '.join(ad_set.get('placement', ['Facebook', 'Instagram']))}"
-            ])
-        
-        lines.extend([
-            "",
-            "## 🎨 Criativos",
-            plan.get('creatives_suggestion', 'Sugestões não disponíveis'),
-            "",
-            "## 📈 KPIs",
-            f"• **Principal:** {kpis.get('primary', 'N/A')}",
-            f"• **Meta:** {kpis.get('target_value', 'A definir')}",
-            ""
-        ])
-        
-        if plan.get('strategy_notes'):
-            lines.extend([
-                "## 💡 Observações Estratégicas",
-                plan.get('strategy_notes'),
-                ""
-            ])
-        
-        lines.extend([
-            "---",
-            "",
-            "**Você aprova este plano?**",
-            "• Digite **'Aprovar'** ou **'OK'** para executar",
-            "• Digite **'Modificar'** seguido do que deseja alterar",
-            "• Digite **'Cancelar'** para desistir"
-        ])
-        
-        return "\n".join(lines)
-    
+
     def _get_last_human_message(self, messages: List) -> Optional[str]:
-        """Extrai a última mensagem do usuário"""
+        """Extrai o conteúdo da última mensagem humana."""
         for msg in reversed(messages):
             if isinstance(msg, HumanMessage) and msg.content:
                 return msg.content
         return None
-    
-    def _validate_briefing(self, briefing_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Valida se o briefing tem informações suficientes"""
-        checks_passed = []
-        warnings = []
+
+    def _extract_campaign_details(self, user_request: str) -> Dict[str, Any]:
+        """Usa o LLM para extrair detalhes da campanha da solicitação do cliente em JSON."""
+        if not self.llm:
+            # Fallback simples se o LLM não estiver disponível
+            return {"product_name": user_request, "campaign_objective": "Conversão", "budget": "Não especificado"}
+
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", 
+             "Você é um assistente que extrai informações de uma solicitação de campanha. "
+             "Extraia os seguintes detalhes: nome do produto/serviço, objetivo principal (ex: VENDAS, LEADS, ALCANCE), "
+             "orçamento total e qualquer detalhe sobre o público-alvo. "
+             "Responda APENAS em formato JSON com as chaves: 'product_name', 'campaign_objective', 'budget', 'target_audience_details'."),
+            ("user", "Solicitação: {request}")
+        ])
         
-        # Campos importantes
-        important_fields = ["objetivo", "publico_alvo", "orcamento"]
-        
-        for field in important_fields:
-            if field in briefing_data and briefing_data[field]:
-                checks_passed.append(f"✅ {field.replace('_', ' ').title()} definido")
-            else:
-                warnings.append(f"⚠️ {field.replace('_', ' ').title()} não informado")
-        
-        # Pode prosseguir se tiver pelo menos objetivo
-        can_proceed = "objetivo" in briefing_data and briefing_data["objetivo"]
-        
-        return ValidationHelper.create_validation_status(
-            is_valid=len(warnings) == 0,
-            checks_passed=checks_passed,
-            checks_failed=[],
-            warnings=warnings,
-            can_proceed=can_proceed
+        chain = prompt | self.llm | JsonOutputParser()
+        try:
+            details = chain.invoke({"request": user_request})
+            return details
+        except Exception as e:
+            print(f"Erro ao extrair detalhes com LLM: {e}")
+            return {"error": "Falha ao extrair detalhes", "original_request": user_request}
+
+    def _create_structured_campaign_plan(self, campaign_details: Dict[str, Any], available_audiences: Dict[str, List]) -> Optional[Dict[str, Any]]:
+        """Cria um plano de campanha detalhado e estruturado em formato JSON usando o LLM."""
+        if not self.llm:
+            return None
+
+        prompt = ChatPromptTemplate.from_template(
+            """
+            Você é um Estrategista de Mídia Paga especialista em Meta Ads. Sua tarefa é criar um plano de campanha completo e acionável em formato JSON.
+
+            **Contexto:**
+            - Detalhes da Solicitação: {details}
+            - Audiências Disponíveis na Conta: {audiences}
+
+            **Sua Tarefa:**
+            Crie um plano de campanha em JSON que o ExecutorAgent possa usar para criar a campanha via API. O JSON deve seguir ESTRITAMENTE a estrutura abaixo.
+
+            **Estrutura JSON de Saída OBRIGATÓRIA:**
+            {{
+              "campaign_name": "Um nome claro e descritivo para a campanha (ex: Vendas - [Nome do Produto] - [Mês/Ano])",
+              "objective": "O objetivo da campanha para a API do Meta. Escolha um desta lista: [OUTCOME_SALES, OUTCOME_LEADS, OUTCOME_ENGAGEMENT, OUTCOME_AWARENESS, OUTCOME_TRAFFIC]",
+              "budget": {{
+                "total": "O valor numérico do orçamento total, extraído dos detalhes.",
+                "type": "LIFETIME"
+              }},
+              "ad_sets": [
+                {{
+                  "name": "Nome do Conjunto de Anúncios (ex: Prospecção - Interesses em Tecnologia)",
+                  "targeting": {{
+                    "type": "INTERESTS",
+                    "audience_ids": ["ID_DA_AUDIENCIA_1", "ID_DA_AUDIENCIA_2"]
+                  }},
+                  "budget_allocation_percentage": "Porcentagem do orçamento total para este conjunto (ex: 60)"
+                }},
+                {{
+                  "name": "Nome do Conjunto de Anúncios (ex: Remarketing - Visitantes do Site 30D)",
+                  "targeting": {{
+                    "type": "REMARKETING",
+                    "audience_ids": ["ID_DE_REMARKETING_1"]
+                  }},
+                  "budget_allocation_percentage": "Porcentagem do orçamento total para este conjunto (ex: 40)"
+                }}
+              ],
+              "creatives_suggestion": "Uma sugestão de 2-3 linhas sobre o tipo de criativo a ser usado. Ex: 'Usar vídeos curtos mostrando o produto em uso e imagens com depoimentos de clientes.'"
+            }}
+
+            Analise a solicitação e as audiências disponíveis e preencha a estrutura JSON com a melhor estratégia.
+            SEMPRE retorne um JSON válido e nada mais.
+            """
         )
-    
-    def _extract_feedback(self, message: str) -> str:
-        """Extrai feedback útil da mensagem do usuário"""
-        # Remove palavras de rejeição para focar no feedback
-        feedback = message.lower()
-        rejection_words = ["não", "nao", "rejeitar", "modificar", "alterar", "mudar"]
         
-        for word in rejection_words:
-            feedback = feedback.replace(word, "")
+        chain = prompt | self.llm | JsonOutputParser()
+        try:
+            plan = chain.invoke({
+                "details": json.dumps(campaign_details),
+                "audiences": json.dumps(available_audiences)
+            })
+            return plan
+        except Exception as e:
+            print(f"Erro ao gerar plano estruturado: {e}")
+            return None
+
+    def _format_plan_for_user(self, plan: Dict[str, Any]) -> str:
+        """Formata o plano JSON em uma mensagem legível para o usuário em Markdown."""
+        lines = [
+            f"## 🚀 Plano de Campanha Criado com Sucesso!",
+            f"**ID do Plano:** `{plan.get('plan_id', 'N/A')}`",
+            f"\n### Visão Geral",
+            f"- **Nome da Campanha:** {plan.get('campaign_name', 'N/A')}",
+            f"- **Objetivo:** {plan.get('objective', 'N/A').replace('OUTCOME_', '').title()}",
+            f"- **Orçamento Total:** R$ {plan.get('budget', {}).get('total', '0.00')}",
+            
+            "\n### Estrutura da Campanha"
+        ]
         
-        return feedback.strip() or message
+        ad_sets = plan.get('ad_sets', [])
+        if ad_sets:
+            for ad_set in ad_sets:
+                lines.append(f"- **Conjunto de Anúncios:** {ad_set.get('name', 'N/A')} ({ad_set.get('budget_allocation_percentage', '0')}%)")
+                targeting = ad_set.get('targeting', {})
+                lines.append(f"  - **Público:** {targeting.get('type', 'N/A').title()} (IDs: {', '.join(targeting.get('audience_ids', []))})")
+
+        lines.append(f"\n### Sugestão de Criativos")
+        lines.append(f"{plan.get('creatives_suggestion', 'Nenhuma sugestão fornecida.')}")
+        
+        lines.append("\n**O plano foi enviado para execução. Você será notificado assim que a campanha for criada.**")
+
+        return "\n".join(lines)

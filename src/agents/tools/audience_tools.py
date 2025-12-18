@@ -78,16 +78,6 @@ class AudienceDataTool:
             self.logger.error(f"Error retrieving behavior audiences: {e}")
             return []
 
-    def get_all_audiences(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Agrega todas as audiências disponíveis em um único dicionário."""
-        return {
-            "interests": self.get_interest_audiences(),
-            "remarketing": self.get_remarketing_audiences(),
-            "lookalike": self.get_lookalike_audiences(),
-            "behaviors": self.get_behavior_audiences(),
-        }
-
-
 
 # Instância global da ferramenta
 audience_data_tool: Optional[AudienceDataTool] = None

@@ -3,38 +3,44 @@ Sistema de autenticação JWT
 """
 
 import jwt
-import hashlib
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 import streamlit as st
+from src.auth.user_manager import UserManager
 
 class JWTAuth:
     """Classe para gerenciar autenticação JWT"""
     
-    def __init__(self, secret_key: str, algorithm: str = 'HS256'):
+    def __init__(self, secret_key: str, algorithm: str = 'HS256', user_manager: UserManager = None):
         self.secret_key = secret_key
         self.algorithm = algorithm
         self.expiration_hours = 24
-    
-    def hash_password(self, password: str) -> str:
-        """Hash da senha usando SHA-256"""
-        return hashlib.sha256(password.encode()).hexdigest()
+        self.user_manager = user_manager
     
     def authenticate_user(self, username: str, password: str) -> bool:
         """
-        Autentica usuário (implementação simplificada)
-        Em produção, consultar banco de dados
+        Autentica usuário usando UserManager
         """
-        # Usuários demo (em produção, consultar BD)
-        demo_users = {
-            'admin': self.hash_password('admin123'),
-            'user': self.hash_password('user123')
-        }
+        if not self.user_manager:
+            # Fallback para usuários demo (apenas para desenvolvimento)
+            import hashlib
+            def hash_password(password: str) -> str:
+                return hashlib.sha256(password.encode()).hexdigest()
+            
+            demo_users = {
+                'admin': hash_password('admin123'),
+                'user': hash_password('user123')
+            }
+            
+            hashed_password = hash_password(password)
+            if username in demo_users and demo_users[username] == hashed_password:
+                token = self.generate_token(username)
+                st.session_state.jwt_token = token
+                return True
+            return False
         
-        hashed_password = self.hash_password(password)
-        
-        if username in demo_users and demo_users[username] == hashed_password:
-            # Gerar token JWT
+        # Usar UserManager para autenticação
+        if self.user_manager.authenticate_user(username, password):
             token = self.generate_token(username)
             st.session_state.jwt_token = token
             return True

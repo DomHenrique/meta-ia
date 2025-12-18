@@ -3,25 +3,18 @@ Cliente para API do Meta Ads (Facebook/Instagram)
 """
 
 import requests
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Optional, Any
-from datetime import datetime, timedelta
 import logging
-import time
-import json
+from typing import Dict, List, Optional, Any, Tuple
+from datetime import datetime
 
 class MetaAdsAPI:
     """Cliente para interagir com a API do Meta Ads"""
     
-    def __init__(self, access_token: str, selected_account_id: Optional[str] = None):
+    def __init__(self, access_token: str, selected_account_id: str = None, avg_order_value: float = 100.0):
         self.access_token = access_token
         self.selected_account_id = selected_account_id
-        self.base_url = "https://graph.facebook.com/v23.0"
-        self.setup_logging()
-    
-    def setup_logging(self):
-        """Configura logging"""
+        self.base_url = "https://graph.facebook.com/v20.0"  # Corrigido: removido espaços
+        self.avg_order_value = avg_order_value
         logging.basicConfig(level=logging.INFO)
         self.logger = logging.getLogger(__name__)
     
@@ -30,583 +23,340 @@ class MetaAdsAPI:
         if not params:
             params = {}
         
-        # Adicionar access token
         params['access_token'] = self.access_token
         
-        # Converter parâmetros complexos (como time_range) para JSON string
-        processed_params = {}
-        for key, value in params.items():
-            if isinstance(value, dict):
-                # Parâmetros como time_range devem ser passados como JSON string
-                processed_params[key] = json.dumps(value)
-            else:
-                processed_params[key] = value
-        
         try:
-            response = requests.get(f"{self.base_url}/{endpoint}", params=processed_params)
-            response.raise_for_status()
-            return response.json()
-        
+            url = f"{self.base_url}/{endpoint}"
+            self.logger.info(f"Fazendo requisição para: {url}")
+            self.logger.info(f"Parâmetros: {params}")
+            response = requests.get(url, params=params)
+            
+            if response.status_code == 200:
+                json_response = response.json()
+                if 'error' in json_response:
+                    self.logger.error(f"Erro na resposta da API: {json_response['error']}")
+                    return json_response
+                return json_response
+            elif response.status_code in [400, 401]:
+                try:
+                    error_response = response.json()
+                    self.logger.error(f"Erro de autenticação: {error_response.get('error', {}).get('message', 'Token inválido')}")
+                except:
+                    self.logger.error(f"Erro de autenticação: {response.status_code}")
+                return None
+            elif response.status_code == 403:
+                try:
+                    error_response = response.json()
+                    self.logger.error(f"Erro de permissão (403): {error_response.get('error', {}).get('message', 'Acesso negado')}")
+                except:
+                    self.logger.error(f"Erro de permissão (403): Acesso negado para o endpoint {endpoint}")
+                return None
+            else:
+                response.raise_for_status()
+                return response.json()
         except requests.exceptions.HTTPError as e:
-            error_msg = f"Erro HTTP na requisição para {endpoint}: {e}"
-            if hasattr(e.response, 'text'):
-                error_msg += f" - Resposta: {e.response.text}"
-            self.logger.error(error_msg)
+            self.logger.error(f"Erro HTTP na requisição para {endpoint}: {e}")
             return None
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Erro na requisição para {endpoint}: {e}")
             return None
-        except json.JSONDecodeError as e:
-            self.logger.error(f"Erro ao decodificar JSON da resposta de {endpoint}: {e}")
+        except ValueError as e:
+            self.logger.error(f"Erro ao decodificar JSON da resposta: {e}")
             return None
-    
+
     def test_connection(self) -> bool:
         """Testa conexão com a API"""
-        try:
-            response = self._make_request("me", {"fields": "id,name"})
-            return response is not None and 'id' in response
-        except Exception as e:
-            self.logger.error(f"Erro no teste de conexão: {e}")
-            return False
-    
+        response = self._make_request("me", {"fields": "id,name"})
+        return response and 'id' in response and 'error' not in response
+
     def get_ad_accounts(self) -> List[Dict[str, Any]]:
         """Busca contas de anúncios"""
         response = self._make_request("me/adaccounts", {
-            "fields": "id,name,account_status,currency,timezone_name"
+            "fields": "id,name,account_status,currency,timezone_name,amount_spent,balance"
         })
-        
-        if response and 'data' in response:
-            return response['data']
-        return []
-    
-    def get_ad_account_id(self) -> Optional[str]:
-        """Busca o ID da conta de anúncios (usa selected_account_id se configurado)"""
-        # Se um account ID foi especificado, usar diretamente
-        if self.selected_account_id:
-            account_id = self.selected_account_id.replace('act_', '') if self.selected_account_id.startswith('act_') else self.selected_account_id
-            return account_id
-        
-        # Caso contrário, buscar a primeira conta disponível
+        return response['data'] if response and 'data' in response else []
+
+    def set_selected_account(self, account_id: str):
+        """Define a conta de anúncios selecionada"""
+        self.selected_account_id = account_id
+
+    def get_campaigns_summary(self) -> List[Dict[str, Any]]:
+        """Busca resumo das campanhas"""
         try:
-            accounts = self.get_ad_accounts()
-            if accounts and len(accounts) > 0:
-                # Retorna o ID da primeira conta (removendo o prefixo 'act_' se existir)
-                account_id = accounts[0].get('id', '')
-                return account_id.replace('act_', '') if account_id.startswith('act_') else account_id
-            return None
-        except Exception as e:
-            self.logger.error(f"Erro ao buscar ad account ID: {e}")
-            return None
-    
-    def get_campaigns_summary(self, ad_account_id: Optional[str] = None, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        """Busca resumo das campanhas da API Meta Ads
-        
-        Args:
-            ad_account_id: ID da conta de anúncios
-            start_date: Data inicial do período (opcional, padrão: 30 dias atrás)
-            end_date: Data final do período (opcional, padrão: hoje)
-        """
-        if not self.access_token:
-            self.logger.warning("Access token não configurado. Retornando lista vazia.")
-            return []
-        
-        # Buscar ad account ID se não fornecido
-        if not ad_account_id:
-            ad_account_id = self.get_ad_account_id()
-        
-        if not ad_account_id:
-            self.logger.warning("Ad Account ID não encontrado. Verifique as permissões do token.")
-            return []
-        
-        # Definir datas padrão se não fornecidas
-        if not end_date:
-            end_date = datetime.now()
-        if not start_date:
-            start_date = end_date - timedelta(days=30)
-        
-        try:
-            # Buscar campanhas com campos básicos
-            campaigns_response = self._make_request(
-                f"act_{ad_account_id}/campaigns",
-                {
-                    "fields": "id,name,status,objective,created_time,updated_time",
-                    "limit": 100
-                }
-            )
-            
-            if not campaigns_response or 'data' not in campaigns_response:
-                self.logger.warning("Nenhuma campanha encontrada ou resposta inválida da API")
+            # Usar conta selecionada ou buscar todas as contas
+            ad_accounts = [{'id': self.selected_account_id}] if self.selected_account_id else self.get_ad_accounts()
+            if not ad_accounts:
+                self.logger.warning("Nenhuma conta de anúncios encontrada")
                 return []
-            
-            campaigns = campaigns_response['data']
-            
-            # Buscar insights para cada campanha
-            campaign_ids = [camp['id'] for camp in campaigns]
-            
-            # Buscar insights agregados para todas as campanhas com período customizado
-            insights_response = self._make_request(
-                f"act_{ad_account_id}/insights",
-                {
-                    "fields": "campaign_id,campaign_name,spend,impressions,clicks,reach,ctr,cpc,cpm",
-                    "level": "campaign",
-                    "time_range": {"since": start_date.strftime('%Y-%m-%d'),
-                                  "until": end_date.strftime('%Y-%m-%d')},
+
+            all_campaigns = []
+            for account in ad_accounts:
+                account_id = account['id']
+                self.logger.info(f"Buscando campanhas para conta: {account_id}")
+                
+                response = self._make_request(f"{account_id}/campaigns", {
+                    "fields": "id,name,status,objective,created_time,updated_time,account_id",
                     "limit": 100
-                }
-            )
-            
-            # Criar dicionário de insights por campaign_id
-            insights_dict = {}
-            if insights_response and 'data' in insights_response:
-                for insight in insights_response['data']:
-                    campaign_id = insight.get('campaign_id', '')
-                    insights_dict[campaign_id] = insight
-            
-            # Combinar dados de campanhas com insights
-            result = []
-            for campaign in campaigns:
-                campaign_id = campaign['id']
-                insight = insights_dict.get(campaign_id, {})
-                
-                # Preparar dados da campanha
-                campaign_data = {
-                    'id': campaign_id,
-                    'campaign_name': campaign.get('name', 'Sem nome'),
-                    'status': campaign.get('status', 'UNKNOWN'),
-                    'objective': campaign.get('objective', 'NONE'),
-                    'created_time': campaign.get('created_time', ''),
-                    'updated_time': campaign.get('updated_time', ''),
-                    'spend': float(insight.get('spend', 0)),
-                    'impressions': int(insight.get('impressions', 0)),
-                    'clicks': int(insight.get('clicks', 0)),
-                    'reach': int(insight.get('reach', 0)),
-                    'ctr': float(insight.get('ctr', 0)) if insight.get('ctr') else 0,
-                    'cpc': float(insight.get('cpc', 0)) if insight.get('cpc') else 0,
-                    'cpm': float(insight.get('cpm', 0)) if insight.get('cpm') else 0
-                }
-                
-                result.append(campaign_data)
-            
-            return result
-            
-        except Exception as e:
-            self.logger.error(f"Erro ao buscar campanhas da API: {e}")
-            return []
-    
-    def get_campaigns(self, date_range=None, status="Todas", objective="Todos", ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Busca campanhas com filtros
-        
-        Args:
-            date_range: Tupla com (start_date, end_date) ou None
-            status: Filtro de status das campanhas
-            objective: Filtro de objetivo das campanhas
-            ad_account_id: ID da conta de anúncios
-        """
-        # Extrair datas do date_range se fornecido
-        start_date = None
-        end_date = None
-        
-        if date_range and isinstance(date_range, tuple) and len(date_range) == 2:
-            start_date_raw, end_date_raw = date_range
-            
-            # Converter date para datetime se necessário
-            if hasattr(start_date_raw, 'year'):  # É um objeto date ou datetime
-                if isinstance(start_date_raw, datetime):
-                    start_date = start_date_raw
-                else:
-                    start_date = datetime.combine(start_date_raw, datetime.min.time())
-            
-            if hasattr(end_date_raw, 'year'):  # É um objeto date ou datetime
-                if isinstance(end_date_raw, datetime):
-                    end_date = end_date_raw
-                else:
-                    end_date = datetime.combine(end_date_raw, datetime.max.time())
-        
-        # Buscar campanhas com período especificado
-        campaigns = self.get_campaigns_summary(
-            ad_account_id=ad_account_id,
-            start_date=start_date,
-            end_date=end_date
-        )
-        
-        if not campaigns:
-            return []
-        
-        # Aplicar filtros
-        if status != "Todas":
-            status_map = {
-                "Ativas": "ACTIVE",
-                "Pausadas": "PAUSED",
-                "Finalizadas": "ARCHIVED"
-            }
-            campaigns = [c for c in campaigns if c.get('status') == status_map.get(status, status)]
-        
-        if objective != "Todos":
-            campaigns = [c for c in campaigns if c.get('objective') == objective]
-        
-        return campaigns
-    
-    def get_campaigns_list(self) -> List[Dict[str, str]]:
-        """Retorna lista simples de campanhas para seleção"""
-        campaigns = self.get_campaigns_summary()
-        return [{'id': c['id'], 'name': c['campaign_name']} for c in campaigns]
-    
-    def get_campaign_time_series(self, campaign_id: str, days: int = 30) -> List[Dict[str, Any]]:
-        """Busca dados temporais de uma campanha da API Meta Ads"""
-        if not self.access_token:
-            self.logger.warning("Access token não configurado.")
-            return []
-        
-        try:
-            # Calcular range de datas
-            end_date = datetime.now()
-            start_date = end_date - timedelta(days=days)
-            
-            # Buscar insights diários da campanha
-            insights_response = self._make_request(
-                f"{campaign_id}/insights",
-                {
-                    "fields": "date_start,spend,impressions,clicks,reach,ctr,cpc,cpm",
-                    "time_range": {
-                        "since": start_date.strftime('%Y-%m-%d'),
-                        "until": end_date.strftime('%Y-%m-%d')
-                    },
-                    "time_increment": 1,  # Dados diários
-                    "level": "campaign"
-                }
-            )
-            
-            if not insights_response or 'data' not in insights_response:
-                self.logger.warning(f"Nenhum dado temporal encontrado para campanha {campaign_id}")
-                return []
-            
-            time_series = []
-            for insight in insights_response['data']:
-                daily_data = {
-                    'date': insight.get('date_start', ''),
-                    'spend': float(insight.get('spend', 0)),
-                    'impressions': int(insight.get('impressions', 0)),
-                    'clicks': int(insight.get('clicks', 0)),
-                    'reach': int(insight.get('reach', 0)),
-                    'ctr': float(insight.get('ctr', 0)) if insight.get('ctr') else 0,
-                    'cpc': float(insight.get('cpc', 0)) if insight.get('cpc') else 0,
-                    'cpm': float(insight.get('cpm', 0)) if insight.get('cpm') else 0
-                }
-                time_series.append(daily_data)
-            
-            # Ordenar por data
-            time_series.sort(key=lambda x: x['date'])
-            
-            return time_series
-            
-        except Exception as e:
-            self.logger.error(f"Erro ao buscar dados temporais da campanha {campaign_id}: {e}")
-            return []
-    
-    def get_audience_insights(self, campaign_id: str) -> Dict[str, Any]:
-        """Busca insights de audiência da API Meta Ads"""
-        if not self.access_token:
-            self.logger.warning("Access token não configurado.")
-            return {}
-        
-        try:
-            # Buscar dados demográficos da campanha
-            insights_response = self._make_request(
-                f"{campaign_id}/insights",
-                {
-                    "fields": "age,gender,impressions",
-                    "breakdowns": "age,gender",
-                    "time_range": {
-                        "since": (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d'),
-                        "until": datetime.now().strftime('%Y-%m-%d')
-                    },
-                    "level": "campaign"
-                }
-            )
-            
-            if not insights_response or 'data' not in insights_response:
-                self.logger.warning(f"Nenhum dado de audiência encontrado para campanha {campaign_id}")
-                return {}
-            
-            # Processar dados de idade e gênero
-            age_distribution = {}
-            gender_distribution = {}
-            
-            for insight in insights_response['data']:
-                age = insight.get('age', 'unknown')
-                gender = insight.get('gender', 'unknown')
-                impressions = int(insight.get('impressions', 0))
-                
-                # Agrupar por idade
-                if age != 'unknown':
-                    age_distribution[age] = age_distribution.get(age, 0) + impressions
-                
-                # Agrupar por gênero
-                if gender != 'unknown':
-                    # Traduzir gênero
-                    gender_pt = {
-                        'male': 'Masculino',
-                        'female': 'Feminino',
-                        'unknown': 'Não especificado'
-                    }.get(gender.lower(), gender)
-                    
-                    gender_distribution[gender_pt] = gender_distribution.get(gender_pt, 0) + impressions
-            
-            return {
-                'age_distribution': age_distribution,
-                'gender_distribution': gender_distribution
-            }
-            
-        except Exception as e:
-            self.logger.error(f"Erro ao buscar insights de audiência da campanha {campaign_id}: {e}")
-            return {}
-    
-    def get_campaign_details(self, campaign_id: str) -> Optional[Dict[str, Any]]:
-        """Busca detalhes específicos de uma campanha"""
-        campaigns = self.get_campaigns_summary()
-        
-        for campaign in campaigns:
-            if campaign['id'] == campaign_id:
-                return campaign
-        
-        return None
-    
-    def get_insights_comparison(self, ad_account_id: Optional[str] = None, days_current: int = 30, days_previous: int = 30, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> Dict[str, Any]:
-        """Busca insights comparativos entre período atual e anterior
-        
-        Args:
-            ad_account_id: ID da conta de anúncios
-            days_current: Número de dias do período atual (usado se start_date/end_date não fornecidos)
-            days_previous: Número de dias do período anterior
-            start_date: Data inicial do período atual (opcional)
-            end_date: Data final do período atual (opcional)
-        """
-        if not self.access_token:
-            self.logger.warning("Access token não configurado.")
-            return {}
-        
-        if not ad_account_id:
-            ad_account_id = self.get_ad_account_id()
-        
-        if not ad_account_id:
-            return {}
-        
-        try:
-            # Calcular períodos baseado nas datas fornecidas ou usar days_current/days_previous
-            if start_date and end_date:
-                # Usar datas fornecidas
-                end_date_current = end_date
-                start_date_current = start_date
-                
-                # Calcular período anterior com a mesma duração
-                period_duration = (end_date_current - start_date_current).days
-                end_date_previous = start_date_current
-                start_date_previous = end_date_previous - timedelta(days=period_duration)
-            else:
-                # Usar comportamento padrão com days_current e days_previous
-                end_date_current = datetime.now()
-                start_date_current = end_date_current - timedelta(days=days_current)
-                
-                # Período anterior
-                start_date_previous = start_date_current - timedelta(days=days_previous)
-                end_date_previous = start_date_current
-            
-            # Buscar insights do período atual
-            current_insights = self._make_request(
-                f"act_{ad_account_id}/insights",
-                {
-                    "fields": "spend,impressions,clicks,reach,ctr,cpc",
-                    "level": "account",
-                    "time_range": {
-                        "since": start_date_current.strftime('%Y-%m-%d'),
-                        "until": end_date_current.strftime('%Y-%m-%d')
-                    }
-                }
-            )
-            
-            # Buscar insights do período anterior
-            previous_insights = self._make_request(
-                f"act_{ad_account_id}/insights",
-                {
-                    "fields": "spend,impressions,clicks,reach,ctr,cpc",
-                    "level": "account",
-                    "time_range": {
-                        "since": start_date_previous.strftime('%Y-%m-%d'),
-                        "until": end_date_previous.strftime('%Y-%m-%d')
-                    }
-                }
-            )
-            
-            # Processar dados
-            current_data = {}
-            previous_data = {}
-            
-            if current_insights and 'data' in current_insights and len(current_insights['data']) > 0:
-                current = current_insights['data'][0]
-                current_data = {
-                    'spend': float(current.get('spend', 0)),
-                    'impressions': int(current.get('impressions', 0)),
-                    'clicks': int(current.get('clicks', 0)),
-                    'reach': int(current.get('reach', 0)),
-                    'ctr': float(current.get('ctr', 0)) if current.get('ctr') else 0,
-                    'cpc': float(current.get('cpc', 0)) if current.get('cpc') else 0
-                }
-            
-            if previous_insights and 'data' in previous_insights and len(previous_insights['data']) > 0:
-                previous = previous_insights['data'][0]
-                previous_data = {
-                    'spend': float(previous.get('spend', 0)),
-                    'impressions': int(previous.get('impressions', 0)),
-                    'clicks': int(previous.get('clicks', 0)),
-                    'reach': int(previous.get('reach', 0)),
-                    'ctr': float(previous.get('ctr', 0)) if previous.get('ctr') else 0,
-                    'cpc': float(previous.get('cpc', 0)) if previous.get('cpc') else 0
-                }
-            
-            # Calcular variações percentuais
-            variations = {}
-            for key in ['spend', 'impressions', 'clicks', 'reach', 'ctr', 'cpc']:
-                current_val = current_data.get(key, 0)
-                previous_val = previous_data.get(key, 0)
-                
-                if previous_val > 0:
-                    variation = ((current_val - previous_val) / previous_val) * 100
-                    variations[key] = variation
-                elif current_val > 0:
-                    variations[key] = 100  # Novo dado
-                else:
-                    variations[key] = 0
-            
-            return {
-                'current': current_data,
-                'previous': previous_data,
-                'variations': variations
-            }
-            
-        except Exception as e:
-            self.logger.error(f"Erro ao buscar insights comparativos: {e}")
-            return {}
-    
-    def get_campaigns_count_comparison(self, ad_account_id: Optional[str] = None, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> Dict[str, int]:
-        """Compara quantidade de campanhas entre períodos
-        
-        Args:
-            ad_account_id: ID da conta de anúncios
-            start_date: Data inicial do período atual (opcional, padrão: 30 dias atrás)
-            end_date: Data final do período atual (opcional, padrão: hoje)
-        """
-        if not ad_account_id:
-            ad_account_id = self.get_ad_account_id()
-        
-        if not ad_account_id:
-            return {'current': 0, 'previous': 0, 'variation': 0}
-        
-        # Definir datas padrão se não fornecidas
-        if not end_date:
-            end_date = datetime.now()
-        if not start_date:
-            start_date = end_date - timedelta(days=30)
-        
-        try:
-            # Buscar todas as campanhas com data de criação
-            all_campaigns = self._make_request(
-                f"act_{ad_account_id}/campaigns",
-                {
-                    "fields": "id,created_time",
-                    "limit": 1000
-                }
-            )
-            
-            if not all_campaigns or 'data' not in all_campaigns:
-                current_campaigns = self.get_campaigns_summary(ad_account_id=ad_account_id, start_date=start_date, end_date=end_date)
-                current_count = len(current_campaigns)
-                return {'current': current_count, 'previous': 0, 'variation': 0}
-            
-            # Calcular período anterior com a mesma duração
-            period_duration = (end_date - start_date).days
-            start_date_previous = start_date - timedelta(days=period_duration)
-            end_date_previous = start_date
-            
-            current_period_count = 0
-            previous_period_count = 0
-            
-            for campaign in all_campaigns['data']:
-                created_time_str = campaign.get('created_time', '')
-                if created_time_str:
-                    try:
-                        # Parse da data (formato ISO: 2024-01-15T10:00:00+0000)
-                        created_time = datetime.strptime(created_time_str.split('+')[0].split('.')[0], '%Y-%m-%dT%H:%M:%S')
+                })
+
+                if response and 'data' in response and 'error' not in response:
+                    self.logger.info(f"Encontradas {len(response['data'])} campanhas")
+                    for campaign in response['data']:
+                        campaign_id = campaign['id']
+                        self.logger.info(f"Buscando insights para campanha: {campaign_id}")
                         
-                        if start_date <= created_time <= end_date:
-                            current_period_count += 1
-                        elif start_date_previous <= created_time < end_date_previous:
-                            previous_period_count += 1
-                    except (ValueError, AttributeError):
-                        # Se não conseguir parsear, ignorar
-                        continue
+                        # Obter insights para o período especificado
+                        insights_response = self._make_request(f"{campaign_id}/insights", {
+                            "fields": "campaign_name,spend,impressions,clicks,reach,ctr,cpc,cpm,frequency,actions,date_start,date_stop",
+                            "date_preset": "last_30d",
+                            "limit": 1
+                        })
+
+                        # Estrutura de dados alinhada com o dashboard
+                        campaign_data = {
+                            'campaign_id': campaign_id,
+                            'campaign_name': campaign.get('name', 'N/A'),
+                            'status': campaign.get('status', 'N/A'),
+                            'objective': campaign.get('objective', 'N/A'),
+                            'spend': 0,
+                            'impressions': 0,
+                            'clicks': 0,
+                            'reach': 0,
+                            'ctr': 0,
+                            'cpc': 0,
+                            'cpm': 0,
+                            'frequency': 0,
+                            'conversions': 0,
+                            'cpa': 0,
+                            'roas': 0,
+                            'created_time': campaign.get('created_time'),
+                            'updated_time': campaign.get('updated_time'),
+                            'account_id': account_id,
+                            'date_start': None,
+                            'date_stop': None
+                        }
+
+                        if insights_response and 'data' in insights_response and insights_response['data']:
+                            insights = insights_response['data'][0]
+                            campaign_data['spend'] = float(insights.get('spend', 0))
+                            campaign_data['impressions'] = int(insights.get('impressions', 0))
+                            campaign_data['clicks'] = int(insights.get('clicks', 0))
+                            campaign_data['reach'] = int(insights.get('reach', 0))
+                            campaign_data['frequency'] = float(insights.get('frequency', 0))
+                            
+                            # Cálculo de CTR
+                            ctr_value = insights.get('ctr', 0)
+                            if isinstance(ctr_value, str):
+                                campaign_data['ctr'] = float(ctr_value) / 100 if ctr_value else 0
+                            else:
+                                campaign_data['ctr'] = float(ctr_value) / 100 if ctr_value else 0
+                            
+                            campaign_data['cpc'] = float(insights.get('cpc', 0))
+                            campaign_data['cpm'] = float(insights.get('cpm', 0))
+                            
+                            # Datas para gráficos
+                            campaign_data['date_start'] = insights.get('date_start')
+                            campaign_data['date_stop'] = insights.get('date_stop')
+
+                            # Conversões
+                            actions = insights.get('actions', [])
+                            for action in actions:
+                                if action.get('action_type') == 'purchase':
+                                    campaign_data['conversions'] = int(action.get('value', 0))
+                                    break
+                            
+                            # CPA e ROAS
+                            if campaign_data['conversions'] > 0:
+                                campaign_data['cpa'] = campaign_data['spend'] / campaign_data['conversions']
+                            if campaign_data['spend'] > 0:
+                                campaign_data['roas'] = (campaign_data['conversions'] * self.avg_order_value) / campaign_data['spend']
+
+                        all_campaigns.append(campaign_data)
+                        self.logger.info(f"Campanha processada: {campaign_data['campaign_name']} - Gasto: R$ {campaign_data['spend']}")
+                else:
+                    self.logger.error(f"Erro ao buscar campanhas para conta {account_id}: {response}")
+            return all_campaigns
+        except Exception as e:
+            self.logger.error(f"Erro ao buscar campanhas: {e}", exc_info=True)
+            return []
+
+    def get_campaigns(self, date_range: Tuple[datetime, datetime] = None, status="Todas", objective="Todos") -> List[Dict[str, Any]]:
+        """Busca campanhas com filtros"""
+        return self.get_campaigns_summary()
+
+    def get_campaigns_list(self) -> List[Dict[str, str]]:
+        """Lista de campanhas para UI"""
+        try:
+            self.logger.info("Iniciando get_campaigns_list")
+            campaigns = self.get_campaigns_summary()
+            self.logger.info(f"get_campaigns_summary retornou {len(campaigns)} campanhas")
             
-            variation = current_period_count - previous_period_count
+            result = []
+            for i, campaign in enumerate(campaigns):
+                self.logger.info(f"Processando campanha {i}: {campaign}")
+                
+                # Priorizar campaign_id, fallback para id
+                campaign_id = campaign.get('campaign_id')
+                if not campaign_id:
+                    campaign_id = campaign.get('id')
+                
+                # Priorizar campaign_name, fallback para name
+                campaign_name = campaign.get('campaign_name')
+                if not campaign_name:
+                    campaign_name = campaign.get('name', 'Sem nome')
+                
+                # Apenas adicionar se tiver ID válido
+                if campaign_id:
+                    result.append({
+                        'id': str(campaign_id),
+                        'name': str(campaign_name)
+                    })
+                    self.logger.info(f"Adicionada campanha: {campaign_id} - {campaign_name}")
+                else:
+                    self.logger.warning(f"Campanha sem ID válido: {campaign}")
             
-            return {
-                'current': current_period_count,
-                'previous': previous_period_count,
-                'variation': variation
+            self.logger.info(f"Lista final gerada com {len(result)} itens")
+            return result
+        except Exception as e:
+            self.logger.error(f"Erro ao obter lista de campanhas: {e}", exc_info=True)
+            return []
+
+    def get_campaign_time_series(self, campaign_id: str, breakdowns: Dict[str, str] = None) -> List[Dict[str, Any]]:
+        """Série temporal com suporte a breakdowns (para filtros)"""
+        try:
+            self.logger.info(f"Iniciando get_campaign_time_series para campanha {campaign_id}")
+            
+            params = {
+                "fields": "date_start,spend,impressions,clicks,reach,ctr,cpc,cpm,actions",
+                "date_preset": "last_30d",
+                "time_increment": 1,
+                "limit": 30
             }
             
-        except Exception as e:
-            self.logger.error(f"Erro ao comparar quantidade de campanhas: {e}")
-            # Fallback: retornar contagem atual
-            try:
-                current_campaigns = self.get_campaigns_summary(ad_account_id=ad_account_id)
-                current_count = len(current_campaigns)
-                return {'current': current_count, 'previous': 0, 'variation': 0}
-            except:
-                return {'current': 0, 'previous': 0, 'variation': 0}
-
-    def get_custom_audiences(self, ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Busca públicos personalizados (Custom Audiences)"""
-        if not ad_account_id:
-            ad_account_id = self.get_ad_account_id()
-        
-        if not ad_account_id:
-            return []
-        
-        try:
-            response = self._make_request(
-                f"act_{ad_account_id}/customaudiences",
-                {
-                    "fields": "id,name,description,approximate_count,subtype,customer_file_source,time_created,time_updated",
-                    "limit": 100
-                }
-            )
-            
+            response = self._make_request(f"{campaign_id}/insights", params)
             if response and 'data' in response:
-                return response['data']
+                self.logger.info(f"Dados temporais obtidos: {len(response['data'])} registros")
+                data = []
+                for d in response['data']:
+                    conversions = 0
+                    actions = d.get('actions', [])
+                    for act in actions:
+                        if act.get('action_type') == 'purchase':
+                            conversions = int(act.get('value', 0))
+                            break
+                    data.append({
+                        'date_start': d.get('date_start'),
+                        'spend': float(d.get('spend', 0)),
+                        'impressions': int(d.get('impressions', 0)),
+                        'clicks': int(d.get('clicks', 0)),
+                        'reach': int(d.get('reach', 0)),
+                        'ctr': float(d.get('ctr', 0)) / 100 if d.get('ctr') else 0,
+                        'cpc': float(d.get('cpc', 0)),
+                        'cpm': float(d.get('cpm', 0)),
+                        'conversions': conversions
+                    })
+                data.sort(key=lambda x: x['date_start'])
+                self.logger.info(f"Retornando {len(data)} registros processados")
+                return data
+            self.logger.info("Nenhum dado temporal encontrado")
             return []
         except Exception as e:
-            self.logger.error(f"Erro ao buscar Custom Audiences: {e}")
+            self.logger.error(f"Erro em time series: {e}", exc_info=True)
             return []
 
-    def get_saved_audiences(self, ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Busca públicos salvos (Saved Audiences)"""
-        if not ad_account_id:
-            ad_account_id = self.get_ad_account_id()
-        
-        if not ad_account_id:
-            return []
-        
+    def get_audience_insights(self, campaign_id: str) -> Dict[str, Any]:
+        """Obtém insights de audiência com múltiplas segmentações"""
         try:
-            response = self._make_request(
-                f"act_{ad_account_id}/saved_audiences",
-                {
-                    "fields": "id,name,description,time_created,time_updated,sentence_lines",
-                    "limit": 100
-                }
-            )
+            self.logger.info(f"Iniciando get_audience_insights para campanha {campaign_id}")
             
+            response = self._make_request(f"{campaign_id}/insights", {
+                "fields": "age,gender,platform,device_platform,region,impressions",
+                "breakdowns": ["age", "gender", "platform", "device_platform", "region"],
+                "date_preset": "last_30d",
+                "limit": 100
+            })
+
             if response and 'data' in response:
-                return response['data']
-            return []
+                self.logger.info(f"Dados de audiência obtidos: {len(response['data'])} registros")
+                data = response['data']
+                age_dist = {}
+                gender_dist = {}
+                platform_dist = {}
+                device_dist = {}
+                region_dist = {}
+
+                for item in data:
+                    imp = int(item.get('impressions', 0))
+                    if 'age' in item:
+                        age_dist[item['age']] = age_dist.get(item['age'], 0) + imp
+                    if 'gender' in item:
+                        gender_dist[item['gender']] = gender_dist.get(item['gender'], 0) + imp
+                    if 'platform' in item:
+                        platform_dist[item['platform']] = platform_dist.get(item['platform'], 0) + imp
+                    if 'device_platform' in item:
+                        device_dist[item['device_platform']] = device_dist.get(item['device_platform'], 0) + imp
+                    if 'region' in item:
+                        region_dist[item['region']] = region_dist.get(item['region'], 0) + imp
+
+                result = {
+                    'age_distribution': age_dist,
+                    'gender_distribution': gender_dist,
+                    'platform_distribution': platform_dist,
+                    'device_distribution': device_dist,
+                    'region_distribution': region_dist
+                }
+                self.logger.info("Dados de audiência processados com sucesso")
+                return result
+            self.logger.info("Nenhum dado de audiência encontrado")
+            return {}
         except Exception as e:
-            self.logger.error(f"Erro ao buscar Saved Audiences: {e}")
-            return []
+            self.logger.error(f"Erro em audience insights: {e}", exc_info=True)
+            return {}
+
+    def get_campaign_details(self, campaign_id: str) -> Optional[Dict[str, Any]]:
+        """Detalhes completos da campanha"""
+        try:
+            self.logger.info(f"Iniciando get_campaign_details para campanha {campaign_id}")
+            
+            campaign_resp = self._make_request(f"{campaign_id}", {
+                "fields": "id,name,status,objective,created_time,updated_time,effective_status"
+            })
+            if not campaign_resp:
+                self.logger.warning(f"Nenhuma resposta para campanha {campaign_id}")
+                return None
+
+            insights_resp = self._make_request(f"{campaign_id}/insights", {
+                "fields": "spend,impressions,clicks,reach,frequency,actions,ctr,cpc,cpm,action_values,date_start,date_stop",
+                "date_preset": "maximum",
+                "limit": 1
+            })
+
+            details = campaign_resp.copy() if campaign_resp else {}
+            if insights_resp and 'data' in insights_resp and insights_resp['data']:
+                self.logger.info("Dados de insights obtidos com sucesso")
+                insights = insights_resp['data'][0]
+                details.update(insights)
+
+                # Conversões e ROAS
+                actions = insights.get('actions', [])
+                conversions = 0
+                for action in actions:
+                    if action.get('action_type') == 'purchase':
+                        conversions = int(action.get('value', 0))
+                        break
+                details['conversions'] = conversions
+                details['roas'] = (conversions * self.avg_order_value) / float(details.get('spend', 1)) if float(details.get('spend', 1)) > 0 else 0
+                
+                # Campos necessários para o dashboard
+                details['campaign_id'] = details.get('id')
+                details['campaign_name'] = details.get('name')
+                details['date_start'] = insights.get('date_start')
+                details['date_stop'] = insights.get('date_stop')
+                
+                self.logger.info(f"Detalhes da campanha processados: {details}")
+            else:
+                self.logger.warning("Nenhum dado de insights encontrado")
+            return details
+        except Exception as e:
+            self.logger.error(f"Erro em get_campaign_details: {e}", exc_info=True)
+            return None

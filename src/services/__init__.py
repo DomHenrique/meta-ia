@@ -1,4 +1,0 @@
-"""
-Serviços auxiliares da aplicação
-"""
-

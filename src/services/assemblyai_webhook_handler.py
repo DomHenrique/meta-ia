@@ -43,6 +43,9 @@ class AssemblyAIWebhookHandler:
         Returns:
             Dicionário com resultado do processamento
         """
+        self.logger.info("Iniciando processamento de webhook da AssemblyAI")
+        self.logger.debug(f"Dados do webhook: {json.dumps(webhook_data, indent=2)[:500]}...")  # Log first 500 chars
+        
         try:
             # Estrutura esperada do webhook da AssemblyAI:
             # {
@@ -66,11 +69,14 @@ class AssemblyAIWebhookHandler:
                     'error': 'transcript_id não encontrado no webhook'
                 }
             
+            self.logger.info(f"Processando webhook para transcript_id: {transcript_id}, status: {status}")
+            
             # Extrair creative_id dos parâmetros do webhook (se enviado)
             creative_id = webhook_data.get('creative_id') or webhook_data.get('metadata', {}).get('creative_id')
             
             # Se não tiver creative_id no webhook, tentar buscar pelo transcript_id
             if not creative_id:
+                self.logger.info(f"Buscando creative_id pelo transcript_id: {transcript_id}")
                 creative_id = self._find_creative_by_transcript_id(transcript_id)
             
             if not creative_id:
@@ -80,13 +86,18 @@ class AssemblyAIWebhookHandler:
                     'error': f'Creative não encontrado para transcript_id: {transcript_id}'
                 }
             
+            self.logger.info(f"Creative encontrado: {creative_id} para transcript: {transcript_id}")
+            
             # Processar baseado no status
             if status == 'completed':
+                self.logger.info(f"Processando transcrição completada para creative {creative_id}")
                 return self._process_completed_transcription(webhook_data, creative_id, transcript_id)
             elif status == 'error':
+                self.logger.info(f"Processando transcrição com erro para creative {creative_id}")
                 return self._process_error_transcription(webhook_data, creative_id, transcript_id)
             else:
                 # Status intermediário (queued, processing)
+                self.logger.info(f"Processando status intermediário '{status}' para creative {creative_id}")
                 return self._process_intermediate_status(webhook_data, creative_id, transcript_id)
         
         except Exception as e:
@@ -104,12 +115,17 @@ class AssemblyAIWebhookHandler:
     ) -> Dict[str, Any]:
         """Processa uma transcrição concluída com sucesso"""
         try:
+            self.logger.info(f"Iniciando processamento de transcrição completada para creative {creative_id}")
+            
             transcript_text = webhook_data.get('text', '')
             confidence = webhook_data.get('confidence')
             words = webhook_data.get('words', [])
             audio_duration = webhook_data.get('audio_duration')
             
+            self.logger.info(f"Transcrição completada recebida, tamanho do texto: {len(transcript_text)} caracteres")
+            
             # Atualizar criativo no banco
+            self.logger.info(f"Atualizando banco com transcrição completada para creative {creative_id}")
             success = self.db_manager.update_creative_transcription(
                 creative_id=creative_id,
                 transcript_id=transcript_id,
@@ -123,6 +139,7 @@ class AssemblyAIWebhookHandler:
                 
                 # Opcional: salvar palavras com timestamps se disponível
                 if words:
+                    self.logger.info(f"Salvando {len(words)} palavras com timestamps para creative {creative_id}")
                     self._save_transcript_words(creative_id, words)
                 
                 return {
@@ -135,6 +152,7 @@ class AssemblyAIWebhookHandler:
                     'audio_duration': audio_duration
                 }
             else:
+                self.logger.error(f"Falha ao atualizar banco para creative {creative_id}")
                 return {
                     'success': False,
                     'error': 'Erro ao atualizar banco de dados'
@@ -155,7 +173,11 @@ class AssemblyAIWebhookHandler:
     ) -> Dict[str, Any]:
         """Processa uma transcrição com erro"""
         try:
+            self.logger.info(f"Iniciando processamento de transcrição com erro para creative {creative_id}")
+            
             error_message = webhook_data.get('error', 'Erro desconhecido')
+            
+            self.logger.error(f"Transcrição {transcript_id} falhou: {error_message}")
             
             # Atualizar criativo com status de erro
             success = self.db_manager.update_creative_transcription(
@@ -167,7 +189,7 @@ class AssemblyAIWebhookHandler:
             )
             
             if success:
-                self.logger.warning(f"Transcrição {transcript_id} falhou: {error_message}")
+                self.logger.info(f"Transcrição {transcript_id} atualizada com status de erro para creative {creative_id}")
                 return {
                     'success': True,
                     'creative_id': creative_id,
@@ -176,6 +198,7 @@ class AssemblyAIWebhookHandler:
                     'error': error_message
                 }
             else:
+                self.logger.error(f"Falha ao atualizar banco com erro para creative {creative_id}")
                 return {
                     'success': False,
                     'error': 'Erro ao atualizar banco de dados'
@@ -196,7 +219,11 @@ class AssemblyAIWebhookHandler:
     ) -> Dict[str, Any]:
         """Processa status intermediário (queued, processing)"""
         try:
+            self.logger.info(f"Iniciando processamento de status intermediário para creative {creative_id}")
+            
             status = webhook_data.get('status', 'processing')
+            
+            self.logger.info(f"Atualizando status intermediário '{status}' para transcrição {transcript_id}")
             
             # Atualizar apenas o status
             success = self.db_manager.update_creative_transcription(
@@ -216,6 +243,7 @@ class AssemblyAIWebhookHandler:
                     'status': status
                 }
             else:
+                self.logger.error(f"Falha ao atualizar status para creative {creative_id}")
                 return {
                     'success': False,
                     'error': 'Erro ao atualizar banco de dados'
@@ -239,6 +267,8 @@ class AssemblyAIWebhookHandler:
             creative_id ou None
         """
         try:
+            self.logger.info(f"Buscando creative_id pelo transcript_id: {transcript_id}")
+            
             if not self.db_manager.connection or self.db_manager.connection.closed:
                 self.db_manager.connect()
             
@@ -254,7 +284,11 @@ class AssemblyAIWebhookHandler:
                 result = cursor.fetchone()
                 
                 if result:
-                    return result['creative_id']
+                    creative_id = result['creative_id']
+                    self.logger.info(f"Creative encontrado: {creative_id} para transcript_id: {transcript_id}")
+                    return creative_id
+                else:
+                    self.logger.warning(f"Nenhum creative encontrado para transcript_id: {transcript_id}")
             
             return None
         
@@ -290,13 +324,16 @@ class AssemblyAIWebhookHandler:
         """
         if not self.webhook_secret:
             # Se não há secret configurado, aceitar sem verificação
+            self.logger.info("Nenhum webhook secret configurado, verificação de assinatura desabilitada")
             return True
         
         if not signature:
             self.logger.warning("Webhook sem assinatura mas secret configurado")
             return False
-        
+
         try:
+            self.logger.info("Verificando assinatura do webhook...")
+            
             # Calcular HMAC SHA256
             expected_signature = hmac.new(
                 self.webhook_secret.encode('utf-8'),
@@ -305,7 +342,14 @@ class AssemblyAIWebhookHandler:
             ).hexdigest()
             
             # Comparar assinaturas (timing-safe)
-            return hmac.compare_digest(expected_signature, signature)
+            is_valid = hmac.compare_digest(expected_signature, signature)
+            
+            if is_valid:
+                self.logger.info("Assinatura do webhook verificada com sucesso")
+            else:
+                self.logger.warning("Assinatura do webhook inválida")
+            
+            return is_valid
         
         except Exception as e:
             self.logger.error(f"Erro ao verificar assinatura: {e}")
@@ -327,6 +371,8 @@ class AssemblyAIWebhookHandler:
             Dicionário com resultado
         """
         try:
+            self.logger.info("Recebendo requisição de webhook")
+            
             # Converter para bytes se necessário
             if isinstance(request_body, str):
                 body_bytes = request_body.encode('utf-8')
@@ -335,8 +381,11 @@ class AssemblyAIWebhookHandler:
                 body_bytes = request_body if isinstance(request_body, bytes) else str(request_body).encode('utf-8')
                 webhook_data = json.loads(body_bytes.decode('utf-8'))
             
+            self.logger.info(f"Requisição de webhook recebida, conteúdo: {len(request_body)} bytes")
+            
             # Verificar assinatura se secret estiver configurado
             if self.webhook_secret:
+                self.logger.info("Verificando assinatura do webhook...")
                 if not self.verify_webhook_signature(body_bytes, signature):
                     self.logger.error("Assinatura do webhook inválida")
                     return {
@@ -346,6 +395,11 @@ class AssemblyAIWebhookHandler:
             
             # Processar webhook
             result = self.process_webhook(webhook_data)
+            
+            if result.get('success'):
+                self.logger.info("Webhook processado com sucesso")
+            else:
+                self.logger.error(f"Erro ao processar webhook: {result.get('error')}")
             
             return result
         
@@ -361,4 +415,3 @@ class AssemblyAIWebhookHandler:
                 'success': False,
                 'error': str(e)
             }
-

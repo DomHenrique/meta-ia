@@ -1,5 +1,0 @@
-# langgraph.yml
-# This file is used by the langgraph-cli to identify the entrypoint of the graph.
-# The entrypoint is the compiled graph object that the CLI will interact with.
-
-entrypoint: src.agents.graphs.agency_graph:app
