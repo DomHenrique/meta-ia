@@ -49,24 +49,33 @@ class Settings:
     # App
     DEBUG: bool = os.getenv('DEBUG', 'False').lower() == 'true'
     
-    # AssemblyAI
-    ASSEMBLYAI_API_KEY: Optional[str] = os.getenv('ASSEMBLYAI_API_KEY')
-    ASSEMBLYAI_WEBHOOK_URL: Optional[str] = os.getenv('ASSEMBLYAI_WEBHOOK_URL')
-    ASSEMBLYAI_WEBHOOK_SECRET: Optional[str] = os.getenv('ASSEMBLYAI_WEBHOOK_SECRET')
-
+    def __post_init__(self):
+        """Validações pós-inicialização"""
+        # Print debug status for verification
+        print(f"DEBUG setting loaded: {self.DEBUG}")
+        
+        if not self.META_ACCESS_TOKEN:
+            print("⚠️  META_ACCESS_TOKEN não configurado")
+            
+        if not self.LANGSMITH_API_KEY:
+            print("⚠️  LANGSMITH_API_KEY não configurado")
+            
+        if not self.OPENAI_API_KEY:
+            print("⚠️  OPENAI_API_KEY não configurado")
+            
+        if not self.EMAIL_HOST_USER:
+            print("⚠️  EMAIL_HOST_USER não configurado")
+    
     def __post_init__(self):
         """Validações pós-inicialização"""
         if not self.META_ACCESS_TOKEN:
             print("⚠️  META_ACCESS_TOKEN não configurado")
-
+            
         if not self.LANGSMITH_API_KEY:
             print("⚠️  LANGSMITH_API_KEY não configurado")
-
+            
         if not self.OPENAI_API_KEY:
             print("⚠️  OPENAI_API_KEY não configurado")
-
+            
         if not self.EMAIL_HOST_USER:
             print("⚠️  EMAIL_HOST_USER não configurado")
-
-        if not self.ASSEMBLYAI_API_KEY:
-            print("⚠️  ASSEMBLYAI_API_KEY não configurado")
