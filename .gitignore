@@ -67,3 +67,45 @@ htmlcov/
 .dmypy.json
 dmypy.json
 
+# Configuration files
+.config/
+.settings/
+.gemini/
+.python-version
+.local/
+.vscode/settings.json
+
+# Debug and trace files
+debug_traces/
+*.trace
+*.log.*
+
+# Test files
+testes.py
+tests/
+*_test.py
+test_*.py
+.pytest_cache/
+.coverage
+htmlcov/
+.nyc_output/
+coverage/
+
+# LangGraph
+.langgraph_api/
+.langgraph/
+.checkpoint/
+
+# Diagnostic and zip files
+*.zip
+*.tar
+*.gz
+*.rar
+*.7z
+
+# System and misc
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+

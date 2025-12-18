@@ -1,0 +1,8 @@
+{
+  "dependencies": [
+    "."
+  ],
+  "graphs": {
+    "agency_graph": "src.agents.graphs.agency_graph:app"
+  }
+}

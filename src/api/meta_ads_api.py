@@ -98,8 +98,14 @@ class MetaAdsAPI:
             self.logger.error(f"Erro ao buscar ad account ID: {e}")
             return None
     
-    def get_campaigns_summary(self, ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Busca resumo das campanhas da API Meta Ads"""
+    def get_campaigns_summary(self, ad_account_id: Optional[str] = None, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """Busca resumo das campanhas da API Meta Ads
+        
+        Args:
+            ad_account_id: ID da conta de anúncios
+            start_date: Data inicial do período (opcional, padrão: 30 dias atrás)
+            end_date: Data final do período (opcional, padrão: hoje)
+        """
         if not self.access_token:
             self.logger.warning("Access token não configurado. Retornando lista vazia.")
             return []
@@ -111,6 +117,12 @@ class MetaAdsAPI:
         if not ad_account_id:
             self.logger.warning("Ad Account ID não encontrado. Verifique as permissões do token.")
             return []
+        
+        # Definir datas padrão se não fornecidas
+        if not end_date:
+            end_date = datetime.now()
+        if not start_date:
+            start_date = end_date - timedelta(days=30)
         
         try:
             # Buscar campanhas com campos básicos
@@ -131,14 +143,14 @@ class MetaAdsAPI:
             # Buscar insights para cada campanha
             campaign_ids = [camp['id'] for camp in campaigns]
             
-            # Buscar insights agregados para todas as campanhas
+            # Buscar insights agregados para todas as campanhas com período customizado
             insights_response = self._make_request(
                 f"act_{ad_account_id}/insights",
                 {
                     "fields": "campaign_id,campaign_name,spend,impressions,clicks,reach,ctr,cpc,cpm",
                     "level": "campaign",
-                    "time_range": {"since": (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d'),
-                                  "until": datetime.now().strftime('%Y-%m-%d')},
+                    "time_range": {"since": start_date.strftime('%Y-%m-%d'),
+                                  "until": end_date.strftime('%Y-%m-%d')},
                     "limit": 100
                 }
             )
@@ -182,8 +194,40 @@ class MetaAdsAPI:
             return []
     
     def get_campaigns(self, date_range=None, status="Todas", objective="Todos", ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Busca campanhas com filtros"""
-        campaigns = self.get_campaigns_summary(ad_account_id=ad_account_id)
+        """Busca campanhas com filtros
+        
+        Args:
+            date_range: Tupla com (start_date, end_date) ou None
+            status: Filtro de status das campanhas
+            objective: Filtro de objetivo das campanhas
+            ad_account_id: ID da conta de anúncios
+        """
+        # Extrair datas do date_range se fornecido
+        start_date = None
+        end_date = None
+        
+        if date_range and isinstance(date_range, tuple) and len(date_range) == 2:
+            start_date_raw, end_date_raw = date_range
+            
+            # Converter date para datetime se necessário
+            if hasattr(start_date_raw, 'year'):  # É um objeto date ou datetime
+                if isinstance(start_date_raw, datetime):
+                    start_date = start_date_raw
+                else:
+                    start_date = datetime.combine(start_date_raw, datetime.min.time())
+            
+            if hasattr(end_date_raw, 'year'):  # É um objeto date ou datetime
+                if isinstance(end_date_raw, datetime):
+                    end_date = end_date_raw
+                else:
+                    end_date = datetime.combine(end_date_raw, datetime.max.time())
+        
+        # Buscar campanhas com período especificado
+        campaigns = self.get_campaigns_summary(
+            ad_account_id=ad_account_id,
+            start_date=start_date,
+            end_date=end_date
+        )
         
         if not campaigns:
             return []
@@ -199,25 +243,6 @@ class MetaAdsAPI:
         
         if objective != "Todos":
             campaigns = [c for c in campaigns if c.get('objective') == objective]
-        
-        # Filtrar por data se fornecido
-        if date_range and isinstance(date_range, tuple) and len(date_range) == 2:
-            start_date, end_date = date_range
-            if isinstance(start_date, datetime) and isinstance(end_date, datetime):
-                filtered_campaigns = []
-                for campaign in campaigns:
-                    created_time = campaign.get('created_time', '')
-                    if created_time:
-                        try:
-                            campaign_date = datetime.strptime(created_time.split('T')[0], '%Y-%m-%d')
-                            if start_date.date() <= campaign_date.date() <= end_date.date():
-                                filtered_campaigns.append(campaign)
-                        except (ValueError, AttributeError):
-                            # Se não conseguir parsear a data, incluir a campanha
-                            filtered_campaigns.append(campaign)
-                    else:
-                        filtered_campaigns.append(campaign)
-                campaigns = filtered_campaigns
         
         return campaigns
     
@@ -346,8 +371,16 @@ class MetaAdsAPI:
         
         return None
     
-    def get_insights_comparison(self, ad_account_id: Optional[str] = None, days_current: int = 30, days_previous: int = 30) -> Dict[str, Any]:
-        """Busca insights comparativos entre período atual e anterior"""
+    def get_insights_comparison(self, ad_account_id: Optional[str] = None, days_current: int = 30, days_previous: int = 30, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> Dict[str, Any]:
+        """Busca insights comparativos entre período atual e anterior
+        
+        Args:
+            ad_account_id: ID da conta de anúncios
+            days_current: Número de dias do período atual (usado se start_date/end_date não fornecidos)
+            days_previous: Número de dias do período anterior
+            start_date: Data inicial do período atual (opcional)
+            end_date: Data final do período atual (opcional)
+        """
         if not self.access_token:
             self.logger.warning("Access token não configurado.")
             return {}
@@ -359,13 +392,24 @@ class MetaAdsAPI:
             return {}
         
         try:
-            # Período atual
-            end_date = datetime.now()
-            start_date_current = end_date - timedelta(days=days_current)
-            
-            # Período anterior
-            start_date_previous = start_date_current - timedelta(days=days_previous)
-            end_date_previous = start_date_current
+            # Calcular períodos baseado nas datas fornecidas ou usar days_current/days_previous
+            if start_date and end_date:
+                # Usar datas fornecidas
+                end_date_current = end_date
+                start_date_current = start_date
+                
+                # Calcular período anterior com a mesma duração
+                period_duration = (end_date_current - start_date_current).days
+                end_date_previous = start_date_current
+                start_date_previous = end_date_previous - timedelta(days=period_duration)
+            else:
+                # Usar comportamento padrão com days_current e days_previous
+                end_date_current = datetime.now()
+                start_date_current = end_date_current - timedelta(days=days_current)
+                
+                # Período anterior
+                start_date_previous = start_date_current - timedelta(days=days_previous)
+                end_date_previous = start_date_current
             
             # Buscar insights do período atual
             current_insights = self._make_request(
@@ -375,7 +419,7 @@ class MetaAdsAPI:
                     "level": "account",
                     "time_range": {
                         "since": start_date_current.strftime('%Y-%m-%d'),
-                        "until": end_date.strftime('%Y-%m-%d')
+                        "until": end_date_current.strftime('%Y-%m-%d')
                     }
                 }
             )
@@ -443,13 +487,25 @@ class MetaAdsAPI:
             self.logger.error(f"Erro ao buscar insights comparativos: {e}")
             return {}
     
-    def get_campaigns_count_comparison(self, ad_account_id: Optional[str] = None) -> Dict[str, int]:
-        """Compara quantidade de campanhas entre períodos"""
+    def get_campaigns_count_comparison(self, ad_account_id: Optional[str] = None, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> Dict[str, int]:
+        """Compara quantidade de campanhas entre períodos
+        
+        Args:
+            ad_account_id: ID da conta de anúncios
+            start_date: Data inicial do período atual (opcional, padrão: 30 dias atrás)
+            end_date: Data final do período atual (opcional, padrão: hoje)
+        """
         if not ad_account_id:
             ad_account_id = self.get_ad_account_id()
         
         if not ad_account_id:
             return {'current': 0, 'previous': 0, 'variation': 0}
+        
+        # Definir datas padrão se não fornecidas
+        if not end_date:
+            end_date = datetime.now()
+        if not start_date:
+            start_date = end_date - timedelta(days=30)
         
         try:
             # Buscar todas as campanhas com data de criação
@@ -462,14 +518,14 @@ class MetaAdsAPI:
             )
             
             if not all_campaigns or 'data' not in all_campaigns:
-                current_campaigns = self.get_campaigns_summary(ad_account_id=ad_account_id)
+                current_campaigns = self.get_campaigns_summary(ad_account_id=ad_account_id, start_date=start_date, end_date=end_date)
                 current_count = len(current_campaigns)
                 return {'current': current_count, 'previous': 0, 'variation': 0}
             
-            # Filtrar campanhas por período
-            end_date = datetime.now()
-            start_date_current = end_date - timedelta(days=30)
-            start_date_previous = start_date_current - timedelta(days=30)
+            # Calcular período anterior com a mesma duração
+            period_duration = (end_date - start_date).days
+            start_date_previous = start_date - timedelta(days=period_duration)
+            end_date_previous = start_date
             
             current_period_count = 0
             previous_period_count = 0
@@ -481,9 +537,9 @@ class MetaAdsAPI:
                         # Parse da data (formato ISO: 2024-01-15T10:00:00+0000)
                         created_time = datetime.strptime(created_time_str.split('+')[0].split('.')[0], '%Y-%m-%dT%H:%M:%S')
                         
-                        if created_time >= start_date_current:
+                        if start_date <= created_time <= end_date:
                             current_period_count += 1
-                        elif start_date_previous <= created_time < start_date_current:
+                        elif start_date_previous <= created_time < end_date_previous:
                             previous_period_count += 1
                     except (ValueError, AttributeError):
                         # Se não conseguir parsear, ignorar
@@ -506,3 +562,51 @@ class MetaAdsAPI:
                 return {'current': current_count, 'previous': 0, 'variation': 0}
             except:
                 return {'current': 0, 'previous': 0, 'variation': 0}
+
+    def get_custom_audiences(self, ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Busca públicos personalizados (Custom Audiences)"""
+        if not ad_account_id:
+            ad_account_id = self.get_ad_account_id()
+        
+        if not ad_account_id:
+            return []
+        
+        try:
+            response = self._make_request(
+                f"act_{ad_account_id}/customaudiences",
+                {
+                    "fields": "id,name,description,approximate_count,subtype,customer_file_source,time_created,time_updated",
+                    "limit": 100
+                }
+            )
+            
+            if response and 'data' in response:
+                return response['data']
+            return []
+        except Exception as e:
+            self.logger.error(f"Erro ao buscar Custom Audiences: {e}")
+            return []
+
+    def get_saved_audiences(self, ad_account_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Busca públicos salvos (Saved Audiences)"""
+        if not ad_account_id:
+            ad_account_id = self.get_ad_account_id()
+        
+        if not ad_account_id:
+            return []
+        
+        try:
+            response = self._make_request(
+                f"act_{ad_account_id}/saved_audiences",
+                {
+                    "fields": "id,name,description,time_created,time_updated,sentence_lines",
+                    "limit": 100
+                }
+            )
+            
+            if response and 'data' in response:
+                return response['data']
+            return []
+        except Exception as e:
+            self.logger.error(f"Erro ao buscar Saved Audiences: {e}")
+            return []

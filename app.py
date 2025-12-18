@@ -19,6 +19,7 @@ import re
 from src.auth.jwt_auth import JWTAuth
 from src.database.db_manager import DatabaseManager
 from src.api.meta_ads_api import MetaAdsAPI
+from src.api.audience_search import AudienceSearch
 from src.chat.webhook_chat import WebhookChat
 from src.agents.interface import LangGraphChatInterface
 from src.utils.data_processor import DataProcessor
@@ -28,6 +29,9 @@ from src.services.assemblyai_service import AssemblyAIService
 from src.services.assemblyai_webhook_handler import AssemblyAIWebhookHandler
 from src.services.assemblyai_retry_service import AssemblyAIRetryService
 from src.agents.nodes.creative_analyzer_agent import CreativeAnalyzerAgent
+from src.agents.tools.audience_tools import initialize_audience_tools
+from src.agents.tools.campaign_tools import initialize_tools
+from src.agents.tools.ad_tools import initialize_ad_tools
 import uuid
 
 # Configuração da página
@@ -44,6 +48,7 @@ def init_components():
     """Inicializa componentes principais da aplicação"""
     settings = Settings()
     db_manager = DatabaseManager(settings.DATABASE_URL)
+    db_manager.create_tables()
     jwt_auth = JWTAuth(settings.JWT_SECRET_KEY)
     
     # Inicializar Meta API com account ID selecionado se disponível
@@ -51,6 +56,9 @@ def init_components():
         access_token=settings.META_ACCESS_TOKEN,
         selected_account_id=settings.META_SELECTED_ACCOUNT_ID
     )
+    initialize_audience_tools(meta_api)
+    initialize_tools(meta_api)
+    initialize_ad_tools(meta_api)
     
     data_processor = DataProcessor()
     
@@ -283,18 +291,56 @@ def show_login_page(jwt_auth: JWTAuth):
                 st.rerun()
             else:
                 st.error("Credenciais inválidas!")
+                
+                
+                ############# Dashboards
 
 def show_dashboard(components: Dict):
     """Dashboard principal com métricas gerais"""
     st.title("📊 Dashboard - Meta Ads")
     _render_selected_account_header(components)
     
+    # Filtro de período
+    st.subheader("📅 Período de Análise")
+    col_date1, col_date2 = st.columns(2)
+    
+    with col_date1:
+        start_date = st.date_input(
+            "Data Inicial",
+            value=datetime.now() - timedelta(days=30),
+            max_value=datetime.now(),
+            help="Selecione a data inicial do período de análise"
+        )
+    
+    with col_date2:
+        end_date = st.date_input(
+            "Data Final",
+            value=datetime.now(),
+            max_value=datetime.now(),
+            help="Selecione a data final do período de análise"
+        )
+    
+    # Converter date para datetime
+    start_datetime = datetime.combine(start_date, datetime.min.time()) if isinstance(start_date, type(datetime.now().date())) else start_date
+    end_datetime = datetime.combine(end_date, datetime.max.time()) if isinstance(end_date, type(datetime.now().date())) else end_date
+    
+    # Validar datas
+    if start_datetime > end_datetime:
+        st.error("⚠️ A data inicial deve ser anterior à data final!")
+        return
+    
+    st.divider()
+    
     # Métricas principais
     col1, col2, col3, col4 = st.columns(4)
     
-    # Buscar dados das campanhas
+    # Buscar dados das campanhas com período selecionado
     current_ad_account = _get_current_ad_account_id(components)
-    campaigns_data = components['meta_api'].get_campaigns_summary(ad_account_id=current_ad_account)
+    campaigns_data = components['meta_api'].get_campaigns_summary(
+        ad_account_id=current_ad_account,
+        start_date=start_datetime,
+        end_date=end_datetime
+    )
     
     if not campaigns_data:
         st.warning("⚠️ Nenhuma campanha encontrada. Verifique se:")
@@ -307,9 +353,17 @@ def show_dashboard(components: Dict):
     if campaigns_data:
         processed_data = components['data_processor'].process_campaigns_data(campaigns_data)
         
-        # Buscar dados comparativos da API
-        comparison_data = components['meta_api'].get_insights_comparison(ad_account_id=current_ad_account, days_current=30, days_previous=30)
-        campaigns_comparison = components['meta_api'].get_campaigns_count_comparison(ad_account_id=current_ad_account)
+        # Buscar dados comparativos da API com período selecionado
+        comparison_data = components['meta_api'].get_insights_comparison(
+            ad_account_id=current_ad_account,
+            start_date=start_datetime,
+            end_date=end_datetime
+        )
+        campaigns_comparison = components['meta_api'].get_campaigns_count_comparison(
+            ad_account_id=current_ad_account,
+            start_date=start_datetime,
+            end_date=end_datetime
+        )
         
         variations = comparison_data.get('variations', {})
         campaigns_variation = campaigns_comparison.get('variation', 0)
@@ -410,6 +464,9 @@ def show_campaigns(components: Dict):
             ["Todos", "CONVERSIONS", "TRAFFIC", "REACH", "BRAND_AWARENESS"]
         )
     
+    # Filtro adicional
+    hide_zero_impressions = st.checkbox("Ocultar campanhas sem impressões", value=True)
+    
     # Buscar e exibir campanhas
     current_ad_account = _get_current_ad_account_id(components)
     campaigns = components['meta_api'].get_campaigns(
@@ -421,6 +478,10 @@ def show_campaigns(components: Dict):
     
     if campaigns:
         df_campaigns = pd.DataFrame(campaigns)
+        
+        # Aplicar filtro de impressões zero
+        if hide_zero_impressions and 'impressions' in df_campaigns.columns:
+            df_campaigns = df_campaigns[df_campaigns['impressions'] > 0]
         
         # Tabela de campanhas
         st.subheader("📋 Lista de Campanhas")
@@ -443,92 +504,282 @@ def show_campaigns(components: Dict):
         else:
             st.dataframe(df_campaigns, use_container_width=True)
 
+import streamlit as st
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
+from typing import Dict
+
 def show_detailed_analysis(components: Dict):
-    """Página de análise detalhada"""
-    st.title("🔍 Análise Detalhada")
+    """Página de análise detalhada enriquecida"""
+    st.title("🔍 Análise Detalhada de Campanha")
+    
+    # Renderiza cabeçalho (assumindo que essas funções auxiliares existem no seu código)
     _render_selected_account_header(components)
-    
-    # Seleção de campanha para análise
     current_ad_account = _get_current_ad_account_id(components)
-    campaigns = components['meta_api'].get_campaigns(ad_account_id=current_ad_account)
     
-    if campaigns:
+    
+    # Busca campanhas (mesma função da página Campanhas, filtrando apenas com impressões)
+    with st.spinner("Carregando lista de campanhas..."):
+        all_campaigns = components['meta_api'].get_campaigns(ad_account_id=current_ad_account)
+        # Filtrar apenas campanhas com impressões > 0
+        campaigns = [c for c in all_campaigns if c.get('impressions', 0) > 0]
+    
+    
+    if not campaigns:
+        st.warning("⚠️ Nenhuma campanha com impressões encontrada nesta conta.")
+        st.info("💡 As campanhas precisam ter gerado impressões para aparecer na análise detalhada.")
+        # Ainda mostrar a biblioteca de públicos mesmo sem campanhas
+    else:
+        # Seletor de Campanha
         selected_campaign = st.selectbox(
-            "Selecione uma campanha para análise detalhada:",
+            "Selecione uma campanha para análise profunda:",
             campaigns,
-            format_func=lambda x: x.get('name', 'Campanha sem nome')
+            format_func=lambda x: f"{x.get('campaign_name', 'Sem nome')} ({x.get('status', 'Unknown')})"
         )
         
         if selected_campaign:
             campaign_id = selected_campaign['id']
             
-            # Análise temporal
-            st.subheader("📅 Performance Temporal")
-            
-            time_series_data = components['meta_api'].get_campaign_time_series(campaign_id)
-            
-            if time_series_data:
+            # --- 1. CARREGAMENTO DOS DADOS ---
+            with st.spinner("Processando inteligência da campanha..."):
+                # Dados temporais (Daily breakdowns)
+                time_series_data = components['meta_api'].get_campaign_time_series(campaign_id)
+                # Dados de Audiência
+                audience_data = components['meta_api'].get_audience_insights(campaign_id)
+
+
+            if not time_series_data:
+                st.warning("⚠️ Não há dados históricos suficientes para esta campanha.")
+                st.info("💡 A campanha pode ser muito recente ou não ter gerado impressões ainda.")
+            else:
+                # Preparação do DataFrame
                 df_time = pd.DataFrame(time_series_data)
                 df_time['date'] = pd.to_datetime(df_time['date'])
                 
-                # Gráfico de linha temporal
-                fig_time = go.Figure()
+                # --- 2. CARDS DE KPI (RESUMO) ---
+                st.subheader("📊 Resumo de Performance (Período Selecionado)")
                 
-                fig_time.add_trace(go.Scatter(
+                # Cálculos de Totais e Médias baseados no DataFrame temporal
+                total_spend = df_time['spend'].sum()
+                total_clicks = df_time['clicks'].sum()
+                total_imp = df_time['impressions'].sum()
+                avg_cpc = total_spend / total_clicks if total_clicks > 0 else 0
+                avg_ctr = (total_clicks / total_imp * 100) if total_imp > 0 else 0
+                avg_cpm = (total_spend / total_imp * 1000) if total_imp > 0 else 0
+
+                kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
+                kpi1.metric("Gasto Total", f"R$ {total_spend:,.2f}")
+                kpi2.metric("Impressões", f"{total_imp:,}")
+                kpi3.metric("Cliques", f"{total_clicks:,}")
+                kpi4.metric("CTR Médio", f"{avg_ctr:.2f}%")
+                kpi5.metric("CPC Médio", f"R$ {avg_cpc:.2f}")
+                
+                st.divider()
+
+                # --- 3. ANÁLISE TEMPORAL INTERATIVA ---
+                st.subheader("📅 Evolução Temporal Interativa")
+            
+                col_ctrl1, col_ctrl2 = st.columns(2)
+                with col_ctrl1:
+                    metric_left = st.selectbox("Eixo Esquerdo (Barras)", 
+                                             ['spend', 'impressions', 'clicks'], 
+                                             index=0,
+                                             format_func=lambda x: x.upper())
+                with col_ctrl2:
+                    metric_right = st.selectbox("Eixo Direito (Linha)", 
+                                              ['ctr', 'cpc', 'cpm', 'reach'], 
+                                              index=0,
+                                              format_func=lambda x: x.upper())
+
+                # Criação do Gráfico Combinado (Barra + Linha)
+                fig_dual = go.Figure()
+
+                # Trace 1: Barras (Métrica de Volume)
+                fig_dual.add_trace(go.Bar(
                     x=df_time['date'],
-                    y=df_time['spend'],
-                    mode='lines+markers',
-                    name='Gasto Diário',
+                    y=df_time[metric_left],
+                    name=metric_left.upper(),
+                    marker_color='#3b5998', # Azul Facebook
+                    opacity=0.6,
                     yaxis='y'
                 ))
-                
-                fig_time.add_trace(go.Scatter(
+
+                # Trace 2: Linha (Métrica de Eficiência)
+                fig_dual.add_trace(go.Scatter(
                     x=df_time['date'],
-                    y=df_time['impressions'],
+                    y=df_time[metric_right],
+                    name=metric_right.upper(),
                     mode='lines+markers',
-                    name='Impressões',
+                    line=dict(width=3, color='#e91e63'), # Rosa destaque
                     yaxis='y2'
                 ))
-                
-                fig_time.update_layout(
-                    title="Performance Temporal da Campanha",
+
+                fig_dual.update_layout(
+                    title=f"Correlação: {metric_left.upper()} vs {metric_right.upper()}",
                     xaxis_title="Data",
-                    yaxis=dict(title="Gasto (R$)", side="left"),
-                    yaxis2=dict(title="Impressões", side="right", overlaying="y"),
-                    hovermode='x unified'
+                    yaxis=dict(title=metric_left.upper(), side="left", showgrid=False),
+                    yaxis2=dict(title=metric_right.upper(), side="right", overlaying="y", showgrid=True),
+                    hovermode='x unified',
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
                 )
-                
-                st.plotly_chart(fig_time, width='stretch')
+                st.plotly_chart(fig_dual, use_container_width=True)
+
+                # --- 4. ANÁLISE DE SAZONALIDADE (DIA DA SEMANA) ---
+                # Recurso extra: Analisar qual dia da semana performa melhor
+                st.subheader("📆 Performance por Dia da Semana")
             
-            # Análise de audiência
-            st.subheader("👥 Análise de Audiência")
+                # Criar coluna dia da semana
+                df_time['day_name'] = df_time['date'].dt.day_name()
+                # Mapear para português e ordenar
+                week_map = {'Monday': 'Seg', 'Tuesday': 'Ter', 'Wednesday': 'Qua', 'Thursday': 'Qui', 
+                           'Friday': 'Sex', 'Saturday': 'Sáb', 'Sunday': 'Dom'}
+                df_time['day_pt'] = df_time['day_name'].map(week_map)
             
-            audience_data = components['meta_api'].get_audience_insights(campaign_id)
+                # Agrupar dados
+                df_week = df_time.groupby('day_pt').agg({
+                    'spend': 'mean',
+                    'ctr': 'mean',
+                    'cpc': 'mean',
+                    'clicks': 'sum'
+                }).reindex(['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom']) # Ordenar dias
+
+                col_week1, col_week2 = st.columns(2)
             
-            if audience_data:
-                col1, col2 = st.columns(2)
+                with col_week1:
+                    # Heatmap de CTR por dia
+                    fig_week = px.bar(
+                        df_week, 
+                        y='ctr', 
+                        title="Média de CTR por Dia da Semana",
+                        labels={'ctr': 'CTR Médio (%)', 'index': 'Dia'},
+                        color='ctr',
+                        color_continuous_scale='Viridis'
+                    )
+                    st.plotly_chart(fig_week, use_container_width=True)
                 
-                with col1:
-                    # Distribuição por idade
-                    age_data = audience_data.get('age_distribution', {})
-                    if age_data:
-                        fig_age = px.pie(
-                            values=list(age_data.values()),
-                            names=list(age_data.keys()),
-                            title="Distribuição por Idade"
-                        )
-                        st.plotly_chart(fig_age, width='stretch')
+                with col_week2:
+                     # Custo por dia
+                    fig_week_cpc = px.bar(
+                        df_week, 
+                        y='cpc', 
+                        title="Custo por Clique (CPC) Médio por Dia",
+                        labels={'cpc': 'CPC Médio (R$)', 'index': 'Dia'},
+                        color='cpc',
+                        color_continuous_scale='RdBu_r' # Vermelho é caro, Azul é barato
+                    )
+                    st.plotly_chart(fig_week_cpc, use_container_width=True)
+
+                # --- 5. ANÁLISE DE AUDIÊNCIA ---
+                st.subheader("👥 Perfil da Audiência")
+                if audience_data:
+                    col_aud1, col_aud2 = st.columns(2)
                 
-                with col2:
-                    # Distribuição por gênero
-                    gender_data = audience_data.get('gender_distribution', {})
-                    if gender_data:
-                        fig_gender = px.bar(
-                            x=list(gender_data.keys()),
-                            y=list(gender_data.values()),
-                            title="Distribuição por Gênero"
-                        )
-                        st.plotly_chart(fig_gender, width='stretch')
+                    with col_aud1:
+                        # Idade
+                        age_data = audience_data.get('age_distribution', {})
+                        if age_data:
+                            df_age = pd.DataFrame(list(age_data.items()), columns=['Idade', 'Impressões'])
+                            # Ordenar faixas etárias se possível
+                            fig_age = px.pie(
+                                df_age, 
+                                values='Impressões', 
+                                names='Idade', 
+                                hole=0.4, # Donut chart é mais moderno
+                                title="Distribuição por Faixa Etária"
+                            )
+                            fig_age.update_traces(textposition='inside', textinfo='percent+label')
+                            st.plotly_chart(fig_age, use_container_width=True)
+                
+                    with col_aud2:
+                        # Gênero
+                        gender_data = audience_data.get('gender_distribution', {})
+                        if gender_data:
+                            df_gender = pd.DataFrame(list(gender_data.items()), columns=['Gênero', 'Impressões'])
+                            fig_gender = px.bar(
+                                df_gender, 
+                                x='Gênero', 
+                                y='Impressões', 
+                                color='Gênero',
+                                title="Distribuição por Gênero",
+                                text_auto='.2s'
+                            )
+                            st.plotly_chart(fig_gender, use_container_width=True)
+
+                # --- 6. TABELA DE DADOS BRUTOS ---
+                with st.expander("Ver dados brutos diários"):
+                    st.dataframe(
+                        df_time[['date', 'spend', 'impressions', 'clicks', 'ctr', 'cpc', 'cpm']].sort_values('date', ascending=False),
+                        use_container_width=True,
+                        column_config={
+                            "date": "Data",
+                            "spend": st.column_config.NumberColumn("Gasto", format="R$ %.2f"),
+                            "ctr": st.column_config.NumberColumn("CTR", format="%.2f%%"),
+                            "cpc": st.column_config.NumberColumn("CPC", format="R$ %.2f"),
+                        }
+                    )
+
+    # --- 7. BIBLIOTECA DE PÚBLICOS ---
+    st.divider()
+    st.subheader("📚 Biblioteca de Públicos da Conta")
+    
+    audience_search = AudienceSearch(components['meta_api'])
+    
+    with st.spinner("Carregando biblioteca de públicos..."):
+        all_audiences = audience_search.get_all_audiences(current_ad_account)
+        
+    tab_custom, tab_saved = st.tabs(["Públicos Personalizados", "Públicos Salvos"])
+    
+    with tab_custom:
+        custom = all_audiences.get('custom_audiences', [])
+        if custom:
+            df_custom = pd.DataFrame(custom)
+            # Selecionar colunas relevantes
+            cols = ['name', 'id', 'approximate_count', 'subtype', 'time_updated']
+            # Filtrar colunas existentes
+            cols = [c for c in cols if c in df_custom.columns]
+            
+            st.dataframe(
+                df_custom[cols], 
+                use_container_width=True,
+                column_config={
+                    "name": "Nome",
+                    "id": "ID",
+                    "approximate_count": "Tamanho Aprox.",
+                    "subtype": "Subtipo",
+                    "time_updated": "Atualizado em"
+                }
+            )
+        else:
+            st.info("Nenhum público personalizado encontrado.")
+            
+    with tab_saved:
+        saved = all_audiences.get('saved_audiences', [])
+        if saved:
+            df_saved = pd.DataFrame(saved)
+            cols = ['name', 'id', 'sentence_lines']
+            cols = [c for c in cols if c in df_saved.columns]
+            
+            st.dataframe(
+                df_saved[cols], 
+                use_container_width=True,
+                column_config={
+                    "name": "Nome",
+                    "id": "ID",
+                    "sentence_lines": "Detalhes"
+                }
+            )
+        else:
+            st.info("Nenhum público salvo encontrado.")
+
+# Funções auxiliares Mock (apenas para o código não quebrar se você copiar e colar direto para testar)
+# No seu código real, mantenha as suas originais.
+def _render_selected_account_header(components):
+    pass 
+
+def _get_current_ad_account_id(components):
+    # Retorna o ID da conta configurado na API
+    return components['meta_api'].get_ad_account_id()
 
 def show_file_upload(components: Dict):
     """Página de upload de arquivos para MinIO"""
@@ -913,15 +1164,22 @@ def show_chat_assistant(components: Dict):
     
     # Gerenciar thread_id por sessão
     if 'chat_thread_id' not in st.session_state:
-        import uuid
         st.session_state.chat_thread_id = str(uuid.uuid4())
     
-    # Criar session_info com dados do usuário
+    # Obter ID da conta atual para garantir consistência
+    current_ad_account_id = _get_current_ad_account_id(components)
+    
+    # Exibir badge da conta ativa
+    if current_ad_account_id:
+        st.caption(f"🔒 Conta Ativa: `{current_ad_account_id}`")
+    
+    # Criar session_info com dados do usuário e CONTA DE ANÚNCIOS
     session_info = {
         'user_id': st.session_state.get('username', 'unknown'),
         'username': st.session_state.get('username', 'unknown'),
         'conversation_id': st.session_state.chat_thread_id,
-        'session_id': st.session_state.chat_thread_id
+        'session_id': st.session_state.chat_thread_id,
+        'ad_account_id': current_ad_account_id  # CRÍTICO: Passar ID da conta para o agente
     }
     
     # Carregar histórico do banco de dados se usando agentes

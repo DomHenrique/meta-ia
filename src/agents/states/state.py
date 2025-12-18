@@ -4,16 +4,33 @@ trabalho de orquestração com dados estruturados.
 """
 from typing import Dict, Any, List, Optional, Literal
 from langgraph.graph import MessagesState
+from .schemas import (
+    SessionInfo,
+    ModificationRequest,
+    ValidationStatus,
+    PrerequisitesCheck,
+    ExecutionProgress,
+    UserNotification,
+    CheckpointData,
+    RollbackPlan,
+    CachedResult,
+    WorkflowContext,
+    DraftMode
+)
 
 class AgentState(MessagesState):
     """
-    Estado compartilhado entre todos osentes. Serve como a memória e o contexto
+    Estado compartilhado entre todos os agentes. Serve como a memória e o contexto
     para a execução de tarefas complexas, desde a análise até a execução.
     """
     
     # --- Contexto Geral e do Usuário ---
-    session_info: Optional[Dict[str, Any]]
+    session_info: Optional[SessionInfo]
     # Exemplo: {"user_id": "...", "username": "...", "conversation_id": "..."}
+    
+    ad_account_id: Optional[str]
+    # ID da conta de anúncios ativa para esta sessão/execução.
+    # Garante que todas as operações sejam feitas na conta correta.
     
     # --- Roteamento e Controle de Fluxo ---
     next_agent: Optional[str]
@@ -55,14 +72,8 @@ class AgentState(MessagesState):
     # === DADOS PARA O FLUXO DE MODIFICAÇÃO ===
     # Gerencia solicitações diretas para modificar entidades existentes.
 
-    modification_request: Optional[Dict[str, Any]]
+    modification_request: Optional[ModificationRequest]
     # Uma solicitação ESTRUTURADA para modificar uma campanha, adset ou anúncio.
-    # Estrutura esperada:
-    # {
-    #   "entity_type": Literal["campaign", "adset", "ad"],
-    #   "entity_id": str,
-    #   "changes": Dict[str, Any]  # ex: {"status": "PAUSED", "daily_budget": 5000}
-    # }
     
     # === DADOS PARA O SOCIAL MEDIA AGENT ===
     # Gerencia dúvidas e extração de dados de posts e resultados de redes sociais.
@@ -74,6 +85,48 @@ class AgentState(MessagesState):
     social_media_results: Optional[Dict[str, Any]]
     # Os dados estruturados retornados pelo SocialMediaAgent.
     # Ex: {"post_id": "...", "reach": 10500, "likes": 320, "comments": 15}
+    
+    # === ESTADOS DE VALIDAÇÃO E PRÉ-REQUISITOS ===
+    # Melhoram a robustez verificando condições antes de operações custosas.
+    
+    validation_status: Optional[ValidationStatus]
+    # Status de validação de dados e operações.
+    
+    prerequisites_check: Optional[PrerequisitesCheck]
+    # Verificação de pré-requisitos antes de executar operações.
+    
+    # === ESTADOS DE PROGRESSO E FEEDBACK ===
+    # Permitem feedback em tempo real para operações longas.
+    
+    execution_progress: Optional[ExecutionProgress]
+    # Progresso da execução atual.
+    
+    user_notifications: Optional[List[UserNotification]]
+    # Lista de notificações para o usuário.
+    
+    # === ESTADOS DE RECUPERAÇÃO E CHECKPOINT ===
+    # Permitem retomar execução após falha sem refazer tudo.
+    
+    checkpoint_data: Optional[CheckpointData]
+    # Dados de checkpoint para recuperação.
+    
+    rollback_plan: Optional[RollbackPlan]
+    # Plano de rollback em caso de falha.
+    
+    # === ESTADOS DE CACHE E OTIMIZAÇÃO ===
+    # Evitam chamadas repetidas à API.
+    
+    cached_results: Optional[CachedResult]
+    # Resultados em cache.
+    
+    # === ESTADOS DE WORKFLOW AVANÇADO ===
+    # Permitem workflows mais complexos e rastreamento de contexto.
+    
+    workflow_context: Optional[WorkflowContext]
+    # Contexto do workflow atual.
+    
+    draft_mode: Optional[DraftMode]
+    # Modo de rascunho para salvar trabalho em progresso.
     
     # --- Campos removidos/substituídos da versão anterior ---
     # campaign_plan: Substituído por 'structured_plan_json' para clareza.

@@ -22,6 +22,7 @@ class LangGraphChatInterface:
     def __init__(self, meta_api: MetaAdsAPI, db_manager: DatabaseManager = None):
         # Carregar configurações
         self.settings = Settings()
+        self.meta_api = meta_api  # Armazenar referência para API
         
         # Configurar LangSmith se as credenciais estiverem disponíveis
         if self.settings.LANGSMITH_API_KEY:
@@ -50,6 +51,16 @@ class LangGraphChatInterface:
             if not thread_id:
                 thread_id = str(uuid.uuid4())
             
+            # --- SECURITY CHECK & ENFORCEMENT ---
+            # Garantir que a conta de anúncios correta está sendo usada
+            ad_account_id = None
+            if session_info and 'ad_account_id' in session_info:
+                ad_account_id = session_info.get('ad_account_id')
+                
+                # Forçar atualização na instância da API
+                if ad_account_id:
+                    self.meta_api.selected_account_id = ad_account_id
+            
             # Obter histórico do chat do banco de dados
             chat_history = []
             if self.db_manager:
@@ -75,6 +86,7 @@ class LangGraphChatInterface:
                 username=session_info.get("username") if session_info else None,
                 user_role=session_info.get("role") if session_info else None,
                 session_info=session_info or {},
+                ad_account_id=ad_account_id,  # Passar ID da conta explicitamente
                 campaigns_data=campaigns_data,  # Passar dados de campanhas para os agentes
                 selected_campaign=None,
                 analysis_results=None,
