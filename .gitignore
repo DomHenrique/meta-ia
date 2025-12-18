@@ -89,3 +89,4 @@ app.log
 # ======================
 # arquivos temporários do sistema ou editor
 *~
+.langgraph_api/
