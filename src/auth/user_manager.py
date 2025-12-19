@@ -136,7 +136,14 @@ class UserManager:
                     (user_id, token, expires_at)
                 )
                 result = cursor.fetchone()
-                token_result = result['token'] if result else None
+                if result:
+                    # Converter tupla em dicionário se necessário
+                    if isinstance(result, (tuple, list)):
+                        token_result = result[0]
+                    else:
+                        token_result = result.get('token') if hasattr(result, 'get') else result['token']
+                else:
+                    token_result = None
                 self.logger.debug(f"[DEBUG] Token inserido no banco de dados: {token_result}")
                 return token_result
                 
@@ -195,26 +202,39 @@ class UserManager:
                 if not result:
                     self.logger.debug("[DEBUG] Token não encontrado no banco de dados")
                     return None
+                
+                # Converter tupla em dicionário se necessário
+                if isinstance(result, (tuple, list)):
+                    token_dict = {
+                        'token': result[0],
+                        'user_id': result[1],
+                        'expires_at': result[2],
+                        'used': result[3],
+                        'username': result[4],
+                        'email': result[5]
+                    }
+                else:
+                    token_dict = result
                     
                 self.logger.debug(f"[DEBUG] Token encontrado no banco de dados")
-                self.logger.debug(f"[DEBUG] Token usado: {result['used']}")
-                self.logger.debug(f"[DEBUG] Token expira em: {result['expires_at']}")
+                self.logger.debug(f"[DEBUG] Token usado: {token_dict['used']}")
+                self.logger.debug(f"[DEBUG] Token expira em: {token_dict['expires_at']}")
                 self.logger.debug(f"[DEBUG] Data/hora atual: {datetime.utcnow()}")
                 
-                if result['used']:
+                if token_dict['used']:
                     self.logger.debug("[DEBUG] Token já foi usado")
                     return None
                     
-                if result['expires_at'] < datetime.utcnow():
+                if token_dict['expires_at'] < datetime.utcnow():
                     self.logger.debug("[DEBUG] Token expirado")
                     return None
                     
-                self.logger.debug(f"[DEBUG] Token válido para usuário: {result['username']}")
+                self.logger.debug(f"[DEBUG] Token válido para usuário: {token_dict['username']}")
                 return {
-                    'token': result['token'],
-                    'user_id': result['user_id'],
-                    'username': result['username'],
-                    'email': result['email']
+                    'token': token_dict['token'],
+                    'user_id': token_dict['user_id'],
+                    'username': token_dict['username'],
+                    'email': token_dict['email']
                 }
                 
         except Exception as e:
@@ -406,7 +426,14 @@ class UserManager:
                     (username, email, password_hash, role)
                 )
                 result = cursor.fetchone()
-                user_id = result['id'] if result else None
+                if result:
+                    # Converter tupla em dicionário se necessário
+                    if isinstance(result, (tuple, list)):
+                        user_id = result[0]
+                    else:
+                        user_id = result.get('id') if hasattr(result, 'get') else result['id']
+                else:
+                    user_id = None
                 self.logger.debug(f"[DEBUG] Usuário inserido no banco de dados com ID: {user_id}")
                 
             # Gerar e enviar token de verificação de email
@@ -443,7 +470,21 @@ class UserManager:
                     "SELECT id, username, email, password_hash, is_active, email_verified, role FROM users WHERE username = %s",
                     (username,)
                 )
-                return cursor.fetchone()
+                result = cursor.fetchone()
+                if result:
+                    # Converter tupla em dicionário se necessário
+                    if isinstance(result, (tuple, list)):
+                        return {
+                            'id': result[0],
+                            'username': result[1],
+                            'email': result[2],
+                            'password_hash': result[3],
+                            'is_active': result[4],
+                            'email_verified': result[5],
+                            'role': result[6]
+                        }
+                    return result
+                return None
         except Exception as e:
             self.logger.error(f"Erro ao buscar usuário {username}: {e}")
             return None
@@ -465,7 +506,21 @@ class UserManager:
                     "SELECT id, username, email, password_hash, is_active, email_verified, role FROM users WHERE email = %s",
                     (email,)
                 )
-                return cursor.fetchone()
+                result = cursor.fetchone()
+                if result:
+                    # Converter tupla em dicionário se necessário
+                    if isinstance(result, (tuple, list)):
+                        return {
+                            'id': result[0],
+                            'username': result[1],
+                            'email': result[2],
+                            'password_hash': result[3],
+                            'is_active': result[4],
+                            'email_verified': result[5],
+                            'role': result[6]
+                        }
+                    return result
+                return None
         except Exception as e:
             self.logger.error(f"Erro ao buscar usuário com email {email}: {e}")
             return None
@@ -504,7 +559,13 @@ class UserManager:
                     (user_id, token, expires_at)
                 )
                 result = cursor.fetchone()
-                return result['token'] if result else None
+                if result:
+                    # Converter tupla em dicionário se necessário
+                    if isinstance(result, (tuple, list)):
+                        return result[0]
+                    else:
+                        return result.get('token') if hasattr(result, 'get') else result['token']
+                return None
                 
         except Exception as e:
             self.logger.error(f"Erro ao gerar token de redefinição de senha: {e}")
@@ -549,18 +610,31 @@ class UserManager:
                 result = cursor.fetchone()
                 if not result:
                     return None
+                
+                # Converter tupla em dicionário se necessário
+                if isinstance(result, (tuple, list)):
+                    reset_dict = {
+                        'token': result[0],
+                        'user_id': result[1],
+                        'expires_at': result[2],
+                        'used': result[3],
+                        'username': result[4],
+                        'email': result[5]
+                    }
+                else:
+                    reset_dict = result
                     
-                if result['used']:
+                if reset_dict['used']:
                     return None
                     
-                if result['expires_at'] < datetime.utcnow():
+                if reset_dict['expires_at'] < datetime.utcnow():
                     return None
                     
                 return {
-                    'token': result['token'],
-                    'user_id': result['user_id'],
-                    'username': result['username'],
-                    'email': result['email']
+                    'token': reset_dict['token'],
+                    'user_id': reset_dict['user_id'],
+                    'username': reset_dict['username'],
+                    'email': reset_dict['email']
                 }
                 
         except Exception as e:
