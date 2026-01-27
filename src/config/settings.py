@@ -51,23 +51,9 @@ class Settings:
     
     def __post_init__(self):
         """Validações pós-inicialização"""
-        # Print debug status for verification
-        print(f"DEBUG setting loaded: {self.DEBUG}")
-        
-        if not self.META_ACCESS_TOKEN:
-            print("⚠️  META_ACCESS_TOKEN não configurado")
+        if self.DEBUG:
+            print(f"DEBUG setting loaded: {self.DEBUG}")
             
-        if not self.LANGSMITH_API_KEY:
-            print("⚠️  LANGSMITH_API_KEY não configurado")
-            
-        if not self.OPENAI_API_KEY:
-            print("⚠️  OPENAI_API_KEY não configurado")
-            
-        if not self.EMAIL_HOST_USER:
-            print("⚠️  EMAIL_HOST_USER não configurado")
-    
-    def __post_init__(self):
-        """Validações pós-inicialização"""
         if not self.META_ACCESS_TOKEN:
             print("⚠️  META_ACCESS_TOKEN não configurado")
             
